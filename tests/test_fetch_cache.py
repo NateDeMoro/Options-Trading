@@ -155,3 +155,42 @@ def test_no_split_leaves_close_unchanged():
     df = underlying_series(4)
     out = fetch_underlying.restore_as_traded(df)
     assert (out["close_traded"] == out["close"]).all()
+
+
+class _FakeStub:
+    def __init__(self):
+        self.calls = []
+        self.channel_name = "not-callable"
+
+    def GetOptionAtTimeQuote(self, request, **kwargs):
+        self.calls.append(kwargs)
+        return "stream"
+
+
+def test_with_deadline_adds_timeout_to_every_stub_call():
+    client = MagicMock()
+    client.stub = _FakeStub()
+    raw = client.stub
+    fetch_options.with_deadline(client, seconds=7)
+    assert client.stub.GetOptionAtTimeQuote("req") == "stream"
+    assert raw.calls == [{"timeout": 7}]
+
+
+def test_with_deadline_keeps_caller_timeout_and_non_callables():
+    client = MagicMock()
+    client.stub = _FakeStub()
+    raw = client.stub
+    fetch_options.with_deadline(client, seconds=7)
+    client.stub.GetOptionAtTimeQuote("req", timeout=1)
+    assert raw.calls == [{"timeout": 1}]
+    assert client.stub.channel_name == "not-callable"
+
+
+def test_with_deadline_is_idempotent():
+    client = MagicMock()
+    client.stub = _FakeStub()
+    raw = client.stub
+    fetch_options.with_deadline(client, seconds=7)
+    fetch_options.with_deadline(client, seconds=99)
+    client.stub.GetOptionAtTimeQuote("req")
+    assert raw.calls == [{"timeout": 7}]
