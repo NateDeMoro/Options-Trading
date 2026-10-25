@@ -146,6 +146,8 @@ No open PRs. Phases are strictly sequential: each depends on the previous phase'
 - Prior-day volume gaps (settled during phase 1 gate): if the prior-day EOD report is empty, the day is recorded as a retryable failure and not cached; contracts missing from a non-empty report get NaN `prev_day_volume` (not 0), and the stale flag treats NaN as not stale. The prior-day EOD request widens `max_dte` by the calendar gap between the two dates; the local 0-60 DTE filter remains the guard.
 - Holdout in phase 1 (settled during phase 1 gate): downloads still run through yesterday and the chain parquet keeps every day, but `quality_report.csv` and `coverage_missing.csv` exclude dates on or after `HOLDOUT_START` unless `--include-holdout` is passed.
 - Parity-outlier tolerance (settled during phase 1 on real XLE data, where the plan's bare pair-width rule flagged about 34% of quotes): flag a strike only when its implied-forward deviation from the expiry median exceeds max(3 x the pair's bid/ask width, 1% of the forward). Both numbers are parameters in `vrp/config.py` (`PARITY_WIDTH_MULT`, `PARITY_FORWARD_FLOOR`).
+- Premium-adjusted signal gaps (settled during phase 2 gate): `premium_z` computes its trailing spread median on the trading calendar (each ticker's series reindexed to `TradingCalendar` days, so a missing day is an empty slot rather than a skipped row) and needs at least `PREMIUM_MIN_FRAC` (0.8) of the window filled, else NaN. One gap no longer blanks the next 252 rows; sparse history still gives NaN.
+- Missing rates (settled during phase 2 gate): phase 2 raises a clear error when the rates file is missing or a needed rate is NaN (including dates before the first observation) instead of falling back to r = 0.
 
 ## Manual steps (human)
 
@@ -209,5 +211,3 @@ Unit, phase 4:
 - `tests/test_robustness.py`: every run is written to the variant registry; crisis windows slice the correct dates and holdout windows are withheld before the holdout run; the holdout evaluation refuses to run if the registry shows changes after freezing.
 
 Coverage gap: no test exercises real ThetaData quirks beyond one live day per phase; real-data checks rely on the quality report and manual steps.
-- Premium-adjusted signal gaps (settled during phase 2 gate): `premium_z` computes its trailing spread median on the trading calendar (each ticker's series reindexed to `TradingCalendar` days, so a missing day is an empty slot rather than a skipped row) and needs at least `PREMIUM_MIN_FRAC` (0.8) of the window filled, else NaN. One gap no longer blanks the next 252 rows; sparse history still gives NaN.
-- Missing rates (settled during phase 2 gate): phase 2 raises a clear error when the rates file is missing or a needed rate is NaN (including dates before the first observation) instead of falling back to r = 0.
