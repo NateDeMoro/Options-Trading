@@ -57,8 +57,7 @@ def run(tickers=config.TICKERS, holdout=config.HOLDOUT_START, chains_dir=config.
     for t in tickers:
         ohlc = pd.read_parquet(Path(underlying_dir) / f"{t}.parquet")
         ohlc.index = pd.to_datetime(ohlc.index)
-        ohlc = ohlc[ohlc.index < pd.Timestamp(holdout)]  # dividends must not reach past the lock
-        fc = build_forecasts(ohlc, holdout)
+        fc = build_forecasts(ohlc, holdout)  # prices are cut at the holdout inside
         fc.index.name = "date"
         fc_frames.append(fc.reset_index().assign(ticker=t))
         chain_path = Path(chains_dir) / f"{t}.parquet"
@@ -66,6 +65,8 @@ def run(tickers=config.TICKERS, holdout=config.HOLDOUT_START, chains_dir=config.
             if rates is None:
                 rates = load_rates(rates_path)
             chain = pd.read_parquet(chain_path, filters=[("date", "<", pd.Timestamp(holdout))])
+            # Only the dividend schedule may extend past the holdout (distribution calendars are
+            # published in advance); no post-holdout price row feeds any output.
             divs = ohlc["dividends"][ohlc["dividends"] > 0] if "dividends" in ohlc else None
             iv_frames.append(build_iv30(chain, rates, divs).assign(ticker=t))
     forecasts = pd.concat(fc_frames, ignore_index=True)

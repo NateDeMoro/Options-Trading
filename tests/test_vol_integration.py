@@ -88,3 +88,26 @@ def test_rate_before_first_observation_raises():
         build.build_iv30(chain, late)
     with pytest.raises(ValueError, match="no risk-free rate"):
         build.build_iv30(chain, pd.Series(dtype=float))
+
+
+def test_post_holdout_dividend_is_used_for_late_chain_but_no_post_holdout_prices(tmp_path):
+    holdout = OHLC.index[1300]
+    und = tmp_path / "und"
+    und.mkdir()
+    ex = OHLC.index[1304]  # ex-dividend after the holdout, before the 21-day expiry
+    ohlc = OHLC.assign(dividends=0.0, splits=0.0, close_traded=OHLC["close"])
+    ohlc.loc[ex, "dividends"] = 0.5
+    ohlc.to_parquet(und / "SPY.parquet")
+    pd.DataFrame({"dtb3": 1.0, "rate": 0.01}, index=OHLC.index).to_parquet(tmp_path / "rates.parquet")
+    d = OHLC.index[1297]
+    div_days = (ex - d).days
+    spot = float(OHLC.loc[d, "close"])
+    (tmp_path / "chains").mkdir()
+    bs_chain(d, spot, 0.2, [21, 45], np.arange(60, 141, 2.5), r=0.01, ticker="SPY",
+             dividends=[(div_days, 0.5)]).to_parquet(tmp_path / "chains" / "SPY.parquet")
+    build.run(["SPY"], holdout=holdout, chains_dir=tmp_path / "chains", underlying_dir=und,
+              rates_path=tmp_path / "rates.parquet", forecasts_path=tmp_path / "fc.parquet",
+              iv30_path=tmp_path / "iv.parquet", eval_path=tmp_path / "eval.csv")
+    iv, fc = pd.read_parquet(tmp_path / "iv.parquet"), pd.read_parquet(tmp_path / "fc.parquet")
+    assert iv["spot"].iloc[0] == pytest.approx(spot, abs=1e-6)  # fails by ~0.5 without the dividend
+    assert fc["date"].max() < holdout and iv["date"].max() < holdout
