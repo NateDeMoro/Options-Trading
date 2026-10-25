@@ -144,3 +144,12 @@ def test_holdout_refuses_without_freeze_record(tmp_path):
     with pytest.raises(HoldoutError, match="freeze"):
         inference.evaluate_holdout(tmp_path / "freeze.json", tmp_path / "registry.json",
                                    lambda s: _daily(), tmp_path / "holdout.json", n_boot=10)
+
+
+def test_crisis_table_random_rows_are_medians_over_draws_not_sums():
+    idx = pd.bdate_range("2020-03-02", "2020-03-31")
+    frames = [pd.DataFrame({"date": idx, "ticker": "COMBINED", "strategy": "random",
+                            "params": f"p|seed={s}", "ret_excess": 0.001}) for s in range(5)]
+    t = robustness.crisis_table(pd.concat(frames), holdout_done=False)
+    row = t[(t["window"] == "2020-03") & (t["strategy"] == "random")].iloc[0]
+    assert row["n_days"] == len(idx) and row["total_return"] == pytest.approx(0.001 * len(idx))

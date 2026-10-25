@@ -82,7 +82,7 @@ def summarize(df: pd.DataFrame, capital: float, ret_col: str = "ret_excess") -> 
         "sharpe": sharpe(r),
         "max_drawdown": dd,
         "max_dd_days": dur,
-        **worst_periods(r),
+        **worst_periods(d.set_index("date")[ret_col].astype(float)),
         "cvar_5": cvar(r, 0.05),
         "skew": float(r.skew()) if n > 2 else float("nan"),
         "turnover_annual": float(traded / years) if years else float("nan"),

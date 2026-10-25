@@ -79,3 +79,12 @@ def test_summarize_margin_under_capital_not_flagged():
 def test_capital_for_combined_scales_with_tickers():
     assert metrics.capital_for("XLE") == config.CAPITAL_PER_TICKER
     assert metrics.capital_for("COMBINED") == config.CAPITAL_PER_TICKER * len(config.COMBINED_TICKERS)
+
+
+def test_summarize_worst_week_and_month_use_dates_not_row_positions():
+    idx = pd.bdate_range("2020-01-06", periods=60)
+    r = np.r_[np.full(10, -0.01), np.full(50, 0.01)]
+    df = pd.DataFrame({"date": idx, "ret_excess": r, "n_open": 1, "hedge_notional": 1.0,
+                       "option_notional": 1.0, "margin": 1.0}).reset_index(drop=True)
+    s = metrics.summarize(df, capital=1e6)
+    assert s["worst_week"] == pytest.approx(-0.05) and s["worst_month"] != pytest.approx(s["total_return"])

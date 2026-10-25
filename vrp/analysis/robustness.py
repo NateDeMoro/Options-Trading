@@ -175,6 +175,14 @@ CRISIS_WINDOWS = [
 ]
 
 
+def _window_stats(g: pd.DataFrame) -> dict:
+    """Use for one series' rows inside a crisis window: days, total return, worst day, drawdown."""
+    r = g.sort_values("date")["ret_excess"]
+    dd, _ = metrics.max_drawdown(r)
+    return {"n_days": len(g), "total_return": float(r.sum()), "worst_day": float(r.min()),
+            "max_drawdown": dd}
+
+
 def crisis_table(daily: pd.DataFrame, holdout_done: bool = False, ticker: str = "COMBINED"
                  ) -> pd.DataFrame:
     """Use for per-window excess return, worst day and drawdown by strategy.
@@ -191,10 +199,8 @@ def crisis_table(daily: pd.DataFrame, holdout_done: bool = False, ticker: str = 
         if not post:
             hi = min(hi, pd.Timestamp(config.HOLDOUT_START) - pd.Timedelta(days=1))
         for name, g in d[d["date"].between(lo, hi)].groupby("strategy"):
-            r = g.sort_values("date")["ret_excess"]
-            dd, _ = metrics.max_drawdown(r)
-            rows.append({"window": label, "strategy": name, "n_days": len(g),
-                         "total_return": float(r.sum()), "worst_day": float(r.min()),
-                         "max_drawdown": dd})
+            draws = [x for _, x in g.groupby("params")] if name == "random" else [g]
+            per = pd.DataFrame([_window_stats(x) for x in draws])  # random: median over its draws
+            rows.append({"window": label, "strategy": name, **per.median().to_dict()})
     return pd.DataFrame(rows, columns=["window", "strategy", "n_days", "total_return",
                                        "worst_day", "max_drawdown"])

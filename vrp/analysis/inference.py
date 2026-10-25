@@ -157,6 +157,6 @@ def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: in
                                               & (daily["ticker"] == "COMBINED")], cap),
     }
     result_path.parent.mkdir(parents=True, exist_ok=True)
+    daily.to_parquet(result_path.with_suffix(".daily.parquet"))  # first: the result file marks "done"
     result_path.write_text(json.dumps(res, indent=1, sort_keys=True, default=float))
-    daily.to_parquet(result_path.with_suffix(".daily.parquet"))
     return res

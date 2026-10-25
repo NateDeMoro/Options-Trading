@@ -15,6 +15,7 @@ import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from vrp import config
@@ -67,7 +68,7 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int) -> pd.
     rnd = daily[(daily["strategy"] == "random") & (daily["ticker"] == "COMBINED")]
     sr_rand = [metrics.sharpe(g.set_index("date")["ret_excess"]) for _, g in rnd.groupby("params")]
     sf = metrics.sharpe(f)
-    share = float((pd.Series(sr_rand) >= sf).mean()) if sr_rand else float("nan")
+    share = float((pd.Series(sr_rand) >= sf).mean()) if sr_rand and np.isfinite(sf) else float("nan")
     return pd.DataFrame([{"sharpe_filtered": sf, "sharpe_always": metrics.sharpe(a), **boot, **dsr,
                           "n_random": len(sr_rand), "share_random_at_or_above_filtered": share}])
 
