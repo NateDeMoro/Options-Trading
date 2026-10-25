@@ -48,7 +48,7 @@ def test_find_is_read_only(tmp_path):
     assert p.read_bytes() == before and [x.name for x in p.parent.iterdir()] == [p.name]
 
 
-def test_refetch_deletes_and_refetches_only_the_listed_days(tmp_path):
+def test_refetch_replaces_only_the_listed_days(tmp_path):
     from unittest.mock import MagicMock
     bad = _write(tmp_path, [40.0, 44.0, 56.0, 60.0])
     other_day = dt.date(2020, 1, 7)
@@ -75,6 +75,22 @@ def test_failed_refetch_keeps_the_old_cached_day_and_leaves_no_temp_files(tmp_pa
     assert [r.status for r in res] == ["failed"]
     assert bad.read_bytes() == before  # the old file is still there
     assert not any(p.name.startswith(".refetch-") for p in tmp_path.iterdir())
+
+
+def test_refetch_finds_an_empty_prior_day_in_the_real_cache(tmp_path):
+    from unittest.mock import MagicMock
+    from thetadata.errors import NoDataFoundError
+    prev = CAL.previous_trading_day(DAY)
+    p = fetch_options.cache_path(tmp_path, "XLE", prev)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame().to_parquet(p)  # the prior day had no vendor data
+    old = _write(tmp_path, [40.0, 44.0, 56.0, 60.0])
+    client = MagicMock()
+    client.option_at_time_quote.return_value = _day_frame([48.0, 50.0, 52.0])
+    client.option_history_eod.side_effect = NoDataFoundError("none")
+    res = suspect.refetch_suspect_days(client, "XLE", [DAY], CAL, tmp_path, retries=1, backoff=0.0)
+    assert [r.status for r in res] == ["fetched"]
+    assert pd.read_parquet(old)["prev_day_volume"].isna().all()
 
 
 def test_cli_flag_runs_the_read_only_diagnostic_without_the_download(monkeypatch):

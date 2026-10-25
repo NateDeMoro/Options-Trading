@@ -2,7 +2,7 @@
 
 Open when a cached ticker-day may have been trimmed around a wrong forward by the old moneyness
 filter (a zero or crossed quote hijacked the forward proxy) or when re-fetching exactly those days.
-`find_suspect_days` only reads the cache. `refetch_suspect_days` replaces only the listed days'
+`find_suspect_days` only reads the cache. `refetch_suspect_days` replaces the listed days'
 cache files only after a successful re-download (needs a ThetaData client).
 """
 import datetime as dt
@@ -70,7 +70,8 @@ def refetch_suspect_days(client, ticker: str, days, cal: TradingCalendar,
     cache_dir.mkdir(parents=True, exist_ok=True)
     for d in days:
         with tempfile.TemporaryDirectory(prefix=".refetch-", dir=cache_dir) as tmp:
-            res = fetch_options.fetch_day(client, ticker, d, cal, Path(tmp), retries, backoff)
+            res = fetch_options.fetch_day(client, ticker, d, cal, Path(tmp), retries, backoff,
+                                          prior_cache_dir=cache_dir)
             new = fetch_options.cache_path(tmp, ticker, d)
             if res.status in ("fetched", "empty") and new.exists():
                 path = fetch_options.cache_path(cache_dir, ticker, d)

@@ -75,7 +75,7 @@ class RandomSell(Strategy):
         for t, g in frame.groupby("ticker"):
             pool = g.loc[g["eligible"], "date"]
             if enterable is not None:
-                pool = pool[pool.isin(list(enterable.get(t, ())))]
+                pool = pool[pool.isin(enterable.get(t, ()))]
             elig = pool.sort_values().to_numpy()
             if len(elig) == 0:
                 self.days[t] = set()

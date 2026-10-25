@@ -99,3 +99,12 @@ def test_summarize_uses_per_date_capital_column_for_turnover_and_margin():
     s = metrics.summarize(df, capital=3_000_000.0)
     assert s["turnover_annual"] == pytest.approx((0.3 + 0.2) / (2 / 252))  # not 1.2m / 3m
     assert s["peak_margin_share"] == pytest.approx(0.5)  # max(1/2, 1.5/3)
+
+
+def test_summarize_rows_with_nan_capital_fall_back_to_scalar_capital():
+    idx = pd.bdate_range("2020-01-06", periods=2)
+    df = pd.DataFrame({"date": idx, "ret_excess": [0.001, 0.002], "ret_total": 0.0, "n_open": 1,
+                       "hedge_notional": 500_000.0, "option_notional": 0.0,
+                       "margin": [500_000.0, 250_000.0], "capital": np.nan, "n_model_marks": 0})
+    s = metrics.summarize(df, capital=1_000_000.0)  # a per-ticker row in a frame with COMBINED rows
+    assert s["peak_margin_share"] == pytest.approx(0.5) and np.isfinite(s["turnover_annual"])

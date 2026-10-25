@@ -67,14 +67,14 @@ def summarize(df: pd.DataFrame, capital: float, ret_col: str = "ret_excess") -> 
     turnover_annual is traded hedge plus option notional per year as a multiple of capital;
     peak_margin_share is the maximum margin in use over capital (flagged when above 100%).
     If df has a `capital` column (COMBINED rows: the capital of the tickers present that date) the
-    capital-based metrics divide by it per date, matching the returns; else by the scalar `capital`.
+    capital-based metrics divide by it per date, matching the returns; rows without one (per-ticker rows in a mixed frame) use the scalar `capital`.
     """
     d = df.sort_values("date")
     r = d[ret_col].astype(float)
     n = len(d)
     dd, dur = max_drawdown(r)
     years = n / ANN
-    cap = d["capital"].astype(float) if "capital" in d else capital
+    cap = d["capital"].astype(float).fillna(capital) if "capital" in d else capital
     traded = ((d["hedge_notional"] + d["option_notional"]) / cap).sum()
     peak = float((d["margin"] / cap).max()) if n else float("nan")
     return {

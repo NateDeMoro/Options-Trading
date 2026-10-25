@@ -141,8 +141,11 @@ def _prior_day_had_no_data(cache_dir: Path, ticker: str, prev: dt.date) -> bool:
 
 def fetch_day(client, ticker: str, day: dt.date, cal: TradingCalendar, cache_dir: Path = config.RAW_OPTIONS,
               retries: int = config.FETCH_RETRIES, backoff: float = config.FETCH_BACKOFF_SECONDS,
-              sleep=time.sleep) -> FetchResult:
+              sleep=time.sleep, prior_cache_dir: Path | None = None) -> FetchResult:
     """Use when you need one ticker-day of raw quotes on disk; skips if cached.
+
+    prior_cache_dir is where the prior day's snapshot is looked up (default cache_dir); pass the real
+    cache when cache_dir is a scratch directory, as the suspect-day re-fetch does.
 
     One option_at_time_quote call (expiration="*", one-day range, minute-boundary time) plus one
     option_history_eod call for the previous trading day's volume only. The cached frame is the
@@ -185,7 +188,7 @@ def fetch_day(client, ticker: str, day: dt.date, cal: TradingCalendar, cache_dir
         # No prior-day report is permanent when the prior day itself has no data (the vendor
         # dropped it, e.g. XLF 2016-09-19 after the distribution): cache with unknown volume.
         # Otherwise it may be transient, so fail and stay retryable.
-        if not _prior_day_had_no_data(cache_dir, ticker, prev):
+        if not _prior_day_had_no_data(prior_cache_dir or cache_dir, ticker, prev):
             _record_failure(cache_dir, ticker, day, err)
             return FetchResult(day, "failed", err)
         eod = None
