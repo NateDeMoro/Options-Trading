@@ -1,0 +1,313 @@
+"""Day loop over a ladder of short straddles with a cash account, plus the dated data view.
+
+Open when changing the simulation order, cash accounting, hedging schedule, data-access rules or
+the daily output columns.
+
+Per ticker, per day t: accrue interest on cash (previous day's T-bill rate over the calendar-day
+gap), pay hedge dividends, settle expiries (as-traded close), mark open positions at the 15:45
+mid (model price at the last IV when a quote is unusable), apply the early-assignment rule,
+re-hedge at the 15:45 spot, then open today's straddle if the strategy says sell. Equity is cash
+plus hedge shares at the last spot minus option liability; daily P&L is the change in equity and
+splits into option, hedge, cost and interest components. Excess P&L removes the daily change of a
+benchmark account holding the capital base in T-bills (so an idle account has zero excess). Positions that fail to mark (no snapshot or spot) are carried unchanged.
+"""
+import math
+from dataclasses import dataclass, field
+
+import pandas as pd
+
+from vrp import config
+from vrp.backtest import cash as cash_mod
+from vrp.backtest import margin as margin_mod
+from vrp.backtest.costs import CostModel
+from vrp.backtest.position import Straddle, leg_delta
+from vrp.backtest.selection import leg_usable, select_straddle
+from vrp.vol import implied
+
+
+class LookaheadError(ValueError):
+    """Raised when a read would expose data not yet known on the simulated day or the holdout."""
+
+
+class DayView:
+    """Use for everything the engine may read on day t: snapshot t, OHLC through t-1 only."""
+
+    def __init__(self, view: "DatedView", date: pd.Timestamp):
+        self._v, self.date = view, date
+
+    def snapshot(self, ticker: str, date=None) -> pd.DataFrame:
+        """Use for the day's 15:45 option snapshot; a later date raises, no data gives an empty frame."""
+        d = self.date if date is None else pd.Timestamp(date)
+        if d > self.date:
+            raise LookaheadError(f"snapshot for {d.date()} requested on {self.date.date()}")
+        g = self._v._chains[ticker].get(d)
+        return g if g is not None else self._v._empty[ticker]
+
+    def ohlc(self, ticker: str, through=None) -> pd.DataFrame:
+        """Use for underlying history; rows through t-1 only, asking for day t or later raises."""
+        o = self._v._ohlc[ticker]
+        if through is None:
+            return o[o.index < self.date]
+        through = pd.Timestamp(through)
+        if through >= self.date:
+            raise LookaheadError(f"OHLC through {through.date()} requested on {self.date.date()}")
+        return o[o.index <= through]
+
+    def close(self, ticker: str, date) -> float:
+        """Use for an earlier as-traded close; day t's own close raises."""
+        d = pd.Timestamp(date)
+        if d >= self.date:
+            raise LookaheadError(f"close of {d.date()} is not known on {self.date.date()}")
+        return float(self._v._ohlc[ticker].loc[d, "close_traded"])
+
+    def settlement_close(self, ticker: str, expiry) -> float:
+        """Use only to settle an option whose expiry has arrived (expiry <= today)."""
+        d = pd.Timestamp(expiry)
+        if d > self.date:
+            raise LookaheadError(f"settlement at {d.date()} requested on {self.date.date()}")
+        return float(self._v._ohlc[ticker].loc[d, "close_traded"])
+
+    def dividends(self, ticker: str) -> pd.Series:
+        """Use for the ex-dividend schedule (published in advance; may extend past the holdout)."""
+        return self._v._div[ticker]
+
+
+class DatedView:
+    """Use as the engine's only data source; refuses dates on or after the holdout unless opened.
+
+    chains: ticker -> flagged chain frame; ohlc: ticker -> OHLC frame with close_traded (and
+    dividends). Prices and chains are cut at the holdout on construction; only the dividend
+    schedule keeps its full length.
+    """
+
+    def __init__(self, chains: dict, ohlc: dict, dividends: dict | None = None,
+                 holdout=config.HOLDOUT_START, allow_holdout: bool = False):
+        self.holdout = pd.Timestamp(holdout)
+        self.allow_holdout = allow_holdout
+        self._div = {}
+        for t, o in ohlc.items():
+            if dividends and t in dividends:
+                s = dividends[t]
+            else:
+                s = o["dividends"] if "dividends" in o else pd.Series(dtype=float)
+            self._div[t] = s[s > 0]
+        self._ohlc = {t: o if allow_holdout else o[o.index < self.holdout] for t, o in ohlc.items()}
+        self._chains, self._empty = {}, {}
+        for t, c in chains.items():
+            if not allow_holdout:
+                c = c[c["date"] < self.holdout]
+            self._chains[t] = {pd.Timestamp(d): g for d, g in c.groupby("date")}
+            self._empty[t] = c.iloc[0:0]
+
+    def for_day(self, date) -> DayView:
+        """Use at the top of each simulated day; raises for the holdout unless opened."""
+        d = pd.Timestamp(date)
+        if d >= self.holdout and not self.allow_holdout:
+            raise LookaheadError(f"{d.date()} is on or after HOLDOUT_START {self.holdout.date()}")
+        return DayView(self, d)
+
+    def ohlc_all(self, ticker: str) -> pd.DataFrame:
+        """Use in tests to inspect the (holdout-cut) price history the view holds."""
+        return self._ohlc[ticker]
+
+
+@dataclass
+class EngineParams:
+    """Use to configure one run: capital base, costs, ladder depth, hedge schedule, entry window."""
+    capital: float = config.CAPITAL_PER_TICKER
+    costs: CostModel = field(default_factory=CostModel.bidask)
+    entries_per_capital: int = config.ENTRIES_PER_CAPITAL
+    multiplier: int = config.CONTRACT_MULTIPLIER
+    hedge_every: int = 1  # re-hedge every n-th loop day (1 = daily, 5 = weekly); entries always hedge
+    target_dte: int = config.TARGET_DTE
+    min_dte: int = config.MIN_ENTRY_DTE
+    max_dte: int = config.MAX_ENTRY_DTE
+
+
+@dataclass
+class Result:
+    daily: pd.DataFrame
+    positions: pd.DataFrame
+    skips: pd.DataFrame
+
+
+@dataclass
+class _DayState:
+    term: pd.DataFrame
+    spot: float
+    fwd: dict
+    quotes: dict
+
+
+def _day_state(chain: pd.DataFrame, t: pd.Timestamp, r: float, divs: pd.Series):
+    """Use to derive the day's term structure, 15:45 spot, forwards and a quote lookup; None if unusable."""
+    if chain.empty:
+        return None
+    term = implied.atm_iv_by_expiry(chain, r)
+    spot = implied.snapshot_spot(term, t, r, divs)
+    if not math.isfinite(spot):
+        return None
+    fwd = {pd.Timestamp(e): f for e, f in zip(term["expiration"], term["forward"]) if math.isfinite(f)}
+    cols = ["expiration", "strike", "right", "bid", "ask", "mid"]
+    flags = chain["flag_any"] if "flag_any" in chain else [False] * len(chain)
+    quotes = {}
+    for (e, k, rt, b, a, m), fl in zip(chain[cols].itertuples(index=False, name=None), flags):
+        quotes.setdefault((pd.Timestamp(e), float(k), rt), (b, a, m, leg_usable(
+            {"bid": b, "ask": a, "flag_any": fl})))  # first duplicate wins, as in selection
+    return _DayState(term, float(spot), fwd, quotes)
+
+
+class Engine:
+    """Use to simulate one strategy on one ticker over a list of trading days."""
+
+    def __init__(self, view: DatedView, rates: pd.Series, strategy, params: EngineParams | None = None):
+        self.view, self.rates, self.strategy = view, rates, strategy
+        self.p = params or EngineParams()
+
+    # -- marking ------------------------------------------------------------------------------
+    def _mark(self, pos: Straddle, st: _DayState, t, r: float):
+        T = (pos.expiration - t).days / config.DAYS_PER_YEAR
+        F = st.fwd.get(pos.expiration, st.spot * math.exp(r * T))
+        prices, ivs, deltas, model = {}, {}, {}, 0
+        for leg in pos.open_legs():
+            q = st.quotes.get((pos.expiration, pos.strike, leg.right))
+            if q is not None and q[3]:
+                price = q[2]
+                iv = implied.implied_vol(price, F, pos.strike, T, r, leg.right)
+                if not math.isfinite(iv):
+                    iv = leg.iv
+            else:
+                iv = leg.iv
+                price = implied.bs_price(F, pos.strike, T, iv, r, leg.right)
+                model += 1
+            prices[leg.right], ivs[leg.right] = price, iv
+            deltas[leg.right] = leg_delta(F, pos.strike, T, iv, leg.right)
+        return prices, ivs, deltas, model
+
+    # -- main loop ----------------------------------------------------------------------------
+    def run(self, ticker: str, dates) -> Result:
+        """Use to run the day loop; returns daily P&L, per-position rows and logged skipped days."""
+        p, costs = self.p, self.p.costs
+        dates = [pd.Timestamp(d) for d in dates]
+        cash = bench = p.capital  # bench: the capital base held in T-bills (excess baseline)
+        prev_equity, prev = p.capital, None
+        open_pos, records, rows, skips = [], [], [], []
+        for i, t in enumerate(dates):
+            day = self.view.for_day(t)
+            divs = day.dividends(ticker)
+            interest = base_interest = 0.0
+            if prev is not None:
+                days = (t - prev).days
+                r_prev = cash_mod.rate_on(self.rates, prev)
+                interest = cash_mod.accrue_interest(cash, r_prev, days)
+                base_interest = cash_mod.accrue_interest(bench, r_prev, days)
+                bench += base_interest
+                cash += interest
+            r = cash_mod.rate_on(self.rates, t)
+            st = _day_state(day.snapshot(ticker), t, r, divs)
+            nxt = dates[i + 1] if i + 1 < len(dates) else None
+            ex_today = [] if prev is None else list(divs[(divs.index > prev) & (divs.index <= t)])
+            d_opt = d_hedge = d_cost = hedge_notional = option_notional = 0.0
+            model_marks = entries = 0
+
+            def book(flow):
+                nonlocal cash, d_opt, d_hedge, d_cost, hedge_notional
+                cash += flow.cash
+                d_opt += flow.pnl_option
+                d_hedge += flow.pnl_hedge
+                d_cost += flow.cost
+                hedge_notional += flow.hedge_notional
+
+            for pos in list(open_pos):
+                for amt in ex_today:
+                    book(pos.dividend(amt))
+                if pos.expiration <= t:
+                    book(pos.settle(day.settlement_close(ticker, pos.expiration), costs.hedge_bps))
+                    open_pos.remove(pos)
+                    records.append(self._record(pos, "settled"))
+                    continue
+                if st is None:
+                    continue  # no snapshot or spot: carry marks and hedge unchanged
+                prices, ivs, deltas, model = self._mark(pos, st, t, r)
+                model_marks += model
+                book(pos.mark(prices, ivs, st.spot))
+                if pos.legs["C"].open and nxt is not None:
+                    d_ex = divs[(divs.index > t) & (divs.index <= min(nxt, pos.expiration))]
+                    if Straddle.call_assigned(st.spot, pos.strike, prices["C"], float(d_ex.sum())):
+                        book(pos.assign_call(st.spot))
+                        pos.call_assigned, pos.assigned_date = True, t
+                if i % p.hedge_every == 0:
+                    book(pos.rehedge(deltas, st.spot, costs.hedge_bps))
+
+            if self.strategy.should_sell(ticker, t):
+                if st is None:
+                    skips.append({"date": t, "ticker": ticker, "reason": "no_snapshot"})
+                else:
+                    opened = self._open(ticker, t, day.snapshot(ticker), st, r)
+                    if isinstance(opened, str):
+                        skips.append({"date": t, "ticker": ticker, "reason": opened})
+                    else:
+                        pos, entry_flow, hedge_flow = opened
+                        book(entry_flow)
+                        book(hedge_flow)
+                        open_pos.append(pos)
+                        entries = 1
+                        option_notional = 2 * pos.strike * pos.size
+
+            equity = cash + sum(pp.equity_value() for pp in open_pos)
+            req = 0.0
+            for pp in open_pos:
+                c = pp.legs["C"].mark if pp.legs["C"].open else None
+                pu = pp.legs["P"].mark if pp.legs["P"].open else None
+                req += margin_mod.straddle_requirement(pp.spot, pp.strike, c, pu, pp.contracts,
+                                                       p.multiplier)
+            pnl = equity - prev_equity
+            rows.append({
+                "date": t, "ticker": ticker, "pnl_total": pnl, "pnl_option": d_opt,
+                "pnl_hedge": d_hedge, "pnl_cost": d_cost, "pnl_interest": interest,
+                "pnl_excess": pnl - base_interest, "ret_total": pnl / p.capital,
+                "ret_excess": (pnl - base_interest) / p.capital, "cash": cash, "equity": equity,
+                "margin": req, "n_open": len(open_pos), "n_entries": entries,
+                "hedge_notional": hedge_notional, "option_notional": option_notional,
+                "n_model_marks": model_marks,
+            })
+            prev_equity, prev = equity, t
+        records += [self._record(pp, "open") for pp in open_pos]
+        return Result(pd.DataFrame(rows), pd.DataFrame(records),
+                      pd.DataFrame(skips, columns=["date", "ticker", "reason"]))
+
+    # -- entry --------------------------------------------------------------------------------
+    def _open(self, ticker, t, chain, st: _DayState, r: float):
+        p, costs = self.p, self.p.costs
+        sel, reason = select_straddle(chain, st.term, p.target_dte, p.min_dte, p.max_dte)
+        if sel is None:
+            return reason
+        T = sel.dte / config.DAYS_PER_YEAR
+        ivs = {rt: implied.implied_vol(q["mid"], sel.forward, sel.strike, T, r, rt)
+               for rt, q in (("C", sel.call), ("P", sel.put))}
+        if not all(math.isfinite(v) for v in ivs.values()):
+            return "iv_failed"
+        contracts = p.capital / p.entries_per_capital / (p.multiplier * st.spot)
+        pos = Straddle(ticker, t, sel.expiration, sel.strike, contracts, p.multiplier)
+        fills = {"C": costs.fill(sel.call["bid"], sel.call["ask"], "sell"),
+                 "P": costs.fill(sel.put["bid"], sel.put["ask"], "sell")}
+        mids = {"C": sel.call["mid"], "P": sel.put["mid"]}
+        commission = 2 * costs.option_commission(contracts)
+        entry = pos.enter(fills, mids, ivs, st.spot, commission)
+        pos.entry_fills, pos.entry_mids, pos.entry_cost = fills, mids, entry.cost
+        pos.call_assigned, pos.assigned_date = False, pd.NaT
+        deltas = {rt: leg_delta(sel.forward, sel.strike, T, ivs[rt], rt) for rt in ("C", "P")}
+        return pos, entry, pos.rehedge(deltas, st.spot, costs.hedge_bps)
+
+    @staticmethod
+    def _record(pos: Straddle, status: str) -> dict:
+        return {
+            "ticker": pos.ticker, "entry_date": pos.entry_date, "expiration": pos.expiration,
+            "strike": pos.strike, "contracts": pos.contracts,
+            "entry_fill_call": pos.entry_fills["C"], "entry_fill_put": pos.entry_fills["P"],
+            "entry_mid_call": pos.entry_mids["C"], "entry_mid_put": pos.entry_mids["P"],
+            "entry_cost": pos.entry_cost, "pnl_option": pos.totals.pnl_option,
+            "pnl_hedge": pos.totals.pnl_hedge, "pnl_cost": pos.totals.cost,
+            "pnl_total": pos.totals.pnl_total, "status": status,
+            "call_assigned": pos.call_assigned, "assigned_date": pos.assigned_date,
+        }

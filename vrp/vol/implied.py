@@ -14,6 +14,12 @@ from scipy.stats import norm
 from vrp import config
 
 _SIGMA_LO, _SIGMA_HI = 1e-4, 5.0
+_SQRT2 = math.sqrt(2.0)
+
+
+def _ncdf(x: float) -> float:
+    """Scalar normal CDF via erfc (about 20x faster than scipy's norm.cdf in the IV root finder)."""
+    return 0.5 * math.erfc(-x / _SQRT2)
 
 
 def bs_price(F: float, K: float, T: float, sigma: float, r: float, right: str) -> float:
@@ -26,8 +32,8 @@ def bs_price(F: float, K: float, T: float, sigma: float, r: float, right: str) -
     d1 = (math.log(F / K) + 0.5 * sd * sd) / sd
     d2 = d1 - sd
     if right == "C":
-        return disc * (F * norm.cdf(d1) - K * norm.cdf(d2))
-    return disc * (K * norm.cdf(-d2) - F * norm.cdf(-d1))
+        return disc * (F * _ncdf(d1) - K * _ncdf(d2))
+    return disc * (K * _ncdf(-d2) - F * _ncdf(-d1))
 
 
 def bs_vega(F: float, K: float, T: float, sigma: float, r: float) -> float:
