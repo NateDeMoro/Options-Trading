@@ -17,6 +17,17 @@ UNDERLYING_START = dt.date(1998, 12, 1)
 # Every date on or after this is locked; only the phase 4 holdout step may read it.
 HOLDOUT_START = dt.date(2024, 7, 1)
 
+# Special distributions the OCC handled by adjusting option strikes (yfinance records them only as
+# a dividend). Each is a corporate action for the engine (no entry crosses it, open straddles close
+# the day before) and its amount is never added back to the forward in the 15:45 spot back-out:
+# the strikes fell by `strike_adjustment`, so option prices never embed the distribution. The hedge
+# still receives it as cash. Add any new one the strike-adjustment detector
+# (vrp.data.suspect.strike_adjustment_dates) flags.
+OCC_ADJUSTED_ACTIONS = {
+    # XLE 2019-12-30: $1.791 special distribution, strikes reduced by $1.79 (e.g. 53 -> 51.21)
+    "XLE": [{"ex_date": dt.date(2019, 12, 30), "strike_adjustment": 1.79, "distribution": 1.791}],
+}
+
 SNAPSHOT_TIME = dt.time(15, 45)  # minute boundary; sub-minute times can hang the vendor client
 EARLY_CLOSE_OFFSET_MIN = 15  # snapshot is this many minutes before the scheduled close
 

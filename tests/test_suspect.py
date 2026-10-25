@@ -100,3 +100,31 @@ def test_cli_flag_runs_the_read_only_diagnostic_without_the_download(monkeypatch
                                                                       refetch=a.refetch_suspect_days))
     build.main(["--find-suspect-days", "--tickers", "XLE"])
     assert seen == {"find": True, "refetch": False}
+
+
+def _chain_days(day_strikes, expiry="2020-02-07"):
+    rows = [{"date": pd.Timestamp(d), "expiration": pd.Timestamp(expiry), "strike": k}
+            for d, ks in day_strikes.items() for k in ks]
+    return pd.DataFrame(rows)
+
+
+def test_strike_adjustment_detector_flags_an_expiry_whose_strikes_all_moved():
+    chain = _chain_days({"2019-12-27": [51.0, 52.0, 53.0, 54.0], "2019-12-30": [49.21, 50.21, 51.21, 52.21]})
+    out = suspect.strike_adjustment_dates(chain)
+    assert list(out["date"]) == [pd.Timestamp("2019-12-30")]
+
+
+def test_strike_adjustment_detector_ignores_normal_strike_churn():
+    chain = _chain_days({"2019-12-27": [51.0, 52.0, 53.0, 54.0], "2019-12-30": [52.0, 53.0, 54.0, 55.0]})
+    assert suspect.strike_adjustment_dates(chain).empty
+
+
+def test_unexplained_adjustments_exclude_known_actions(monkeypatch):
+    import datetime as dt
+    from tests.fixtures.frames import underlying_series
+    chain = _chain_days({"2020-01-02": [51.0, 52.0, 53.0], "2020-01-03": [49.0, 50.0, 48.5]})
+    ohlc = underlying_series(5)
+    assert len(suspect.unexplained_strike_adjustments(chain, "XLE", ohlc)) == 1
+    monkeypatch.setattr(suspect.config, "OCC_ADJUSTED_ACTIONS", {"XLE": [
+        {"ex_date": dt.date(2020, 1, 3), "strike_adjustment": 2.0, "distribution": 2.0}]})
+    assert suspect.unexplained_strike_adjustments(chain, "XLE", ohlc).empty

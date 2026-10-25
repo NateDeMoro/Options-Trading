@@ -77,6 +77,32 @@ def test_view_refuses_holdout_unless_opened():
     assert len(opened.for_day(ohlc.index[7]).snapshot("XLE")) > 0
 
 
+def test_settlement_close_uses_last_trading_day_on_or_before_expiry():
+    ohlc = flat_ohlc(30)
+    ohlc.loc[ohlc.index[8]:, ["open", "high", "low", "close", "close_traded"]] = 90.0
+    gap = pd.Timestamp("2020-01-18")  # a Saturday: no row, the Friday before is the last close
+    day = _view(ohlc, chains_for_path(ohlc, 0.2)).for_day(ohlc.index[12])
+    assert day.settlement_close("XLE", gap) == 90.0
+    assert day.settlement_close("XLE", ohlc.index[3]) == 100.0
+    with pytest.raises(LookaheadError):
+        day.settlement_close("XLE", ohlc.index[13])
+
+
+def test_expiry_on_a_closed_day_settles_at_the_prior_close():
+    ohlc = flat_ohlc(70)
+    closed = [d for d in ohlc.index if d.weekday() == 4][4]  # an unscheduled closure on a Friday
+    chain = chains_for_path(ohlc, 0.2)
+    chain = chain[chain["date"] != closed]
+    ohlc = ohlc.drop(closed)
+    res = _run(ohlc, chain)  # used to raise KeyError on the missing close
+    pos = res.positions
+    hit = pos[pos["expiration"] == closed]
+    assert len(hit) > 3 and (hit["status"] == "settled").all()
+    thursday = closed - pd.Timedelta(days=1)
+    d = res.daily.set_index("date")
+    assert d.loc[thursday, "n_open"] < d.loc[closed - pd.Timedelta(days=2), "n_open"]
+
+
 # ---- ladder and zero-vol known answer ---------------------------------------------------------
 
 def test_zero_vol_pnl_is_premium_minus_costs():
@@ -337,3 +363,43 @@ def test_model_mark_falls_back_to_last_iv_when_the_expiry_has_no_atm_iv():
     res = _run(ohlc, holed, strat=_OnlyFirst())
     assert res.daily.set_index("date").loc[day, "n_model_marks"] == 2
     assert np.isfinite(res.daily["pnl_total"]).all()
+
+
+# ---- OCC-adjusted distributions ---------------------------------------------------------------
+
+def _occ_setup(monkeypatch, ex):
+    import datetime as dt
+    monkeypatch.setattr(config, "OCC_ADJUSTED_ACTIONS", {"XLE": [
+        {"ex_date": ex.date(), "strike_adjustment": 1.79, "distribution": 1.791}]})
+
+
+def test_occ_distribution_is_a_corporate_action_but_not_added_back_to_the_spot(monkeypatch):
+    ohlc = flat_ohlc(70)
+    ex = ohlc.index[39]  # a Friday: the day before, every listed expiry is on or after the ex-date
+    _occ_setup(monkeypatch, ex)
+    with_div = ohlc.copy()
+    with_div.loc[ex, "dividends"] = 1.791
+    v = _view(with_div, chains_for_path(ohlc, 0.2))
+    day = v.for_day(ohlc.index[37])
+    assert list(day.dividends("XLE").index) == [ex] and len(day.spot_dividends("XLE")) == 0
+    assert day.next_action("XLE") == ex
+    kw = dict(costs=CostModel.bidask(), block_action_crossing=False)
+    res_div = _run(with_div, chains_for_path(ohlc, 0.2), **kw)
+    res_none = _run(ohlc, chains_for_path(ohlc, 0.2), **kw)
+    assert (res_div.positions["status"] == "corporate_action").sum() > 5  # closed the day before
+    # the chain embeds no distribution, so the recorded dividend must not move any day's P&L
+    pd.testing.assert_frame_equal(res_div.daily, res_none.daily)
+    blocked = _run(with_div, chains_for_path(ohlc, 0.2), costs=CostModel.bidask())
+    pos = blocked.positions
+    assert not ((pos["entry_date"] < ex) & (pos["expiration"] >= ex)).any()
+    assert "corporate_action" in set(blocked.skips["reason"])
+
+
+def test_occ_distribution_closes_open_straddles_the_day_before(monkeypatch):
+    ohlc = flat_ohlc(70)
+    ex = ohlc.index[40]
+    _occ_setup(monkeypatch, ex)
+    ohlc.loc[ex, "dividends"] = 1.791
+    res = _run(ohlc, chains_for_path(ohlc, 0.2), costs=CostModel.bidask(), block_action_crossing=False)
+    ca = res.positions[res.positions["status"] == "corporate_action"]
+    assert len(ca) > 5 and (ca["expiration"] >= ex).all()

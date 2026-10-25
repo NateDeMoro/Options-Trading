@@ -26,7 +26,7 @@ from vrp.backtest import margin as margin_mod
 from vrp.backtest.costs import CostModel
 from vrp.backtest.position import Straddle, leg_delta
 from vrp.backtest.selection import leg_usable, select_straddle
-from vrp.data.fetch_underlying import corporate_action_dates
+from vrp.data.fetch_underlying import corporate_action_dates, spot_dividends
 from vrp.vol import implied
 
 
@@ -77,11 +77,16 @@ class DayView:
         return float(self._v._ohlc[ticker].loc[d, "close_traded"])
 
     def settlement_close(self, ticker: str, expiry) -> float:
-        """Use only to settle an option whose expiry has arrived (expiry <= today)."""
+        """Use only to settle an option whose expiry has arrived (expiry <= today).
+
+        An expiry that is not a trading day (an unscheduled closure, a Saturday expiry) settles at
+        the close of the last trading day on or before it.
+        """
         d = pd.Timestamp(expiry)
         if d > self.date:
             raise LookaheadError(f"settlement at {d.date()} requested on {self.date.date()}")
-        return float(self._v._ohlc[ticker].loc[d, "close_traded"])
+        o = self._v._ohlc[ticker]
+        return float(o.loc[o.index[o.index <= d][-1], "close_traded"])
 
     def next_action(self, ticker: str):
         """Use for the first corporate-action date after today (a Timestamp), or None."""
@@ -91,6 +96,11 @@ class DayView:
     def dividends(self, ticker: str) -> pd.Series:
         """Use for the ex-dividend schedule (published in advance; may extend past the holdout)."""
         return self._v._div[ticker]
+
+    def spot_dividends(self, ticker: str) -> pd.Series:
+        """Use for the dividends added back to forwards in the spot back-out: the schedule without
+        OCC-adjusted distributions (their strikes were cut, so option prices do not embed them)."""
+        return spot_dividends(self._v._div[ticker], ticker)
 
 
 class DatedView:
@@ -108,7 +118,7 @@ class DatedView:
         self._div, self._actions = {}, {}
         for t, o in ohlc.items():
             # action dates are calendar facts like the dividend schedule: kept past the holdout cut
-            self._actions[t] = (list(corporate_action_dates(o)) if "splits" in o else [])
+            self._actions[t] = list(corporate_action_dates(o, t))
             if dividends and t in dividends:
                 s = dividends[t]
             else:
@@ -236,7 +246,7 @@ class Engine:
                 bench += base_interest
                 cash += interest
             r = cash_mod.rate_on(self.rates, t)
-            st = _day_state(day.snapshot(ticker), t, r, divs)
+            st = _day_state(day.snapshot(ticker), t, r, day.spot_dividends(ticker))
             nxt = dates[i + 1] if i + 1 < len(dates) else None
             ex_today = [] if prev is None else list(divs[(divs.index > prev) & (divs.index <= t)])
             d_opt = d_hedge = d_cost = hedge_notional = option_notional = 0.0
@@ -255,8 +265,10 @@ class Engine:
             for pos in list(open_pos):
                 for amt in ex_today:
                     book(pos.dividend(amt))
-                if pos.expiration <= t:
-                    book(pos.settle(day.settlement_close(ticker, pos.expiration), costs.hedge_bps))
+                # an expiry on a day with no trading (closure) settles today, the last close before it
+                if pos.expiration <= t or (nxt is not None and pos.expiration < nxt):
+                    close = day.settlement_close(ticker, min(pos.expiration, t))
+                    book(pos.settle(close, costs.hedge_bps))
                     open_pos.remove(pos)
                     records.append(self._record(pos, "settled"))
                     continue

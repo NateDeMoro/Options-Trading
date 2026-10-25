@@ -12,7 +12,7 @@ import pandas as pd
 
 from vrp import config
 from vrp.data.calendar import TradingCalendar
-from vrp.data.fetch_underlying import read_cached
+from vrp.data.fetch_underlying import read_cached, spot_dividends
 from vrp.vol import evaluate, implied, walkforward
 
 
@@ -79,7 +79,8 @@ def run(tickers=config.TICKERS, holdout=config.HOLDOUT_START, chains_dir=config.
             chain = pd.read_parquet(chain_path, filters=[("date", "<", pd.Timestamp(holdout))])
             # Only the dividend schedule may extend past the holdout (distribution calendars are
             # published in advance); no post-holdout price row feeds any output.
-            divs = ohlc["dividends"][ohlc["dividends"] > 0] if "dividends" in ohlc else None
+            divs = (spot_dividends(ohlc["dividends"][ohlc["dividends"] > 0], t)  # OCC-adjusted ones out
+                    if "dividends" in ohlc else None)
             iv = build_iv30(chain, rates, divs, calendar).assign(ticker=t)
             iv_frames.append(iv)
             spot = iv.set_index(pd.DatetimeIndex(iv["date"]))["spot"]
