@@ -122,7 +122,8 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
             primary = r["sample"] == "pooled"
             rows.append({"test": f"skill_{r['sample'].lower()}", "estimate": r["slope"], "se": r["se"],
                          "p_value": r["p_value"], "n_obs": r["n_positions"], "n_eff": r["n_eff"],
-                         "mde": r["mde_slope"], "sharpe_filtered": sf, "sharpe_always": sa,
+                         "mde": r["mde_slope"], **{c: r[c] for c in r.index if c.startswith("p_block_")},
+                         "sharpe_filtered": sf, "sharpe_always": sa,
                          "passes": bool(r["p_value"] < 0.05) if primary and np.isfinite(r["p_value"]) else None,
                          "note": ("PRIMARY: slope of return on premium on entry band_z, ticker fixed effects, "
                                   "date-block bootstrap" if primary else "secondary: SPY alone")})

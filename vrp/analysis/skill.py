@@ -5,7 +5,7 @@ quintile sort. The sample is always-sell's own positions (bid/ask fills, base co
 free of the filter's time-in-market: each position's return on premium is its P&L (options,
 hedge and costs, no interest) over its entry straddle mid premium, regressed on the entry-day
 band_z with ticker fixed effects, pooled across tickers. Inference is a moving-block bootstrap
-over entry dates: blocks of `BLOCK` consecutive entry dates, and every position entered on a
+over entry dates: blocks of `BLOCK` (63) consecutive entry dates, and every position entered on a
 drawn date moves with it, so same-day trades across tickers stay paired. The one-sided p-value
 tests a positive slope; the bootstrap SE gives the effective number of independent
 observations (N x (iid SE / bootstrap SE)^2) and the minimum detectable slope.
@@ -18,7 +18,7 @@ from scipy.stats import norm
 
 from vrp import config
 
-BLOCK = 21  # trading days per bootstrap block (one monthly expiry cycle)
+BLOCK = config.SKILL_BLOCK  # pre-registered pass/fail block (entry dates); 21 and 126 are sensitivity only
 MULTIPLIER = config.CONTRACT_MULTIPLIER
 
 
@@ -28,11 +28,22 @@ def position_table(positions: pd.DataFrame, start=None, end=None) -> pd.DataFram
     Keeps always-sell rows (when a `strategy` column exists) that were settled or closed (not
     still open), entered on or after `start` and before `end` when given, with a defined entry
     band_z and a positive entry premium. ret is pnl_total / entry mid premium (interest excluded).
+    With `end` given (the pre-holdout test) every kept position must have an `exit_date` before
+    `end`: a position entered before `end` that settled or closed on or after it would carry post-`end` P&L, so the
+    function raises ValueError rather than use it.
     """
     p = positions
     if "strategy" in p:
         p = p[p["strategy"] == "always"]
     p = p[p["status"] != "open"]
+    if end is not None:
+        if "exit_date" not in p:
+            raise ValueError("positions need an exit_date to be checked against the end of the sample")
+        late = pd.DatetimeIndex(p["exit_date"]).normalize() >= pd.Timestamp(end)
+        early = pd.DatetimeIndex(p["entry_date"]).normalize() < pd.Timestamp(end)
+        if bool((late & early & ~p["status"].eq("open").to_numpy()).any()):
+            raise ValueError(f"positions settled or closed on or after {pd.Timestamp(end).date()} "
+                             "cannot enter the pre-holdout skill test")
     premium = (p["entry_premium_mid"] if "entry_premium_mid" in p else
                (p["entry_mid_call"] + p["entry_mid_put"]) * p["contracts"] * MULTIPLIER)
     out = pd.DataFrame({"ticker": p["ticker"].to_numpy(),
@@ -182,8 +193,13 @@ def skill_tables(positions: pd.DataFrame, start=None, end=None, n_boot: int = 20
     """Use for the full answer-3 output: (rows, quintiles) for the pooled sample and SPY alone.
 
     rows has one line per sample ("pooled" over `tickers` with ticker fixed effects, "SPY"
-    secondary) with the skill_test fields; quintiles stacks each sample's quintile sort.
+    secondary) with the skill_test fields plus `p_block_<n>` (the p-value at the sensitivity block
+    lengths of config.SKILL_SENSITIVITY_BLOCKS); quintiles stacks each sample's quintile sort.
     """
-    rows = [{"sample": label, **skill_test(sub, n_boot, block, seed)}
-            for label, sub in _samples(positions, start, end, tickers)]
+    rows = []
+    for label, sub in _samples(positions, start, end, tickers):
+        row = {"sample": label, **skill_test(sub, n_boot, block, seed)}
+        for b in config.SKILL_SENSITIVITY_BLOCKS:  # sensitivity only; the pass/fail block is `block`
+            row[f"p_block_{b}"] = skill_test(sub, n_boot, b, seed)["p_value"]
+        rows.append(row)
     return pd.DataFrame(rows), quintile_tables(positions, start, end, tickers)

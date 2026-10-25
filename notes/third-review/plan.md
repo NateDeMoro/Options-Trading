@@ -9,6 +9,12 @@ last_updated: 2026-10-25
 
 Source: third review (five angles, real data). Each item maps to a row in `notes/findings.md` (#47-63); mark each fixed in the same PR. No real results exist yet, so changing the pre-registered test now is legitimate; the README must say the test was redefined before any results, and why.
 
+## Decisions (user, 2026-10-25, after the gate review)
+
+- Skill-test bootstrap block: 63 entry dates (`config.SKILL_BLOCK`) decides pass/fail; the slope p-value is also reported at 21 and 126 (`SKILL_SENSITIVITY_BLOCKS`) as sensitivity. Reason: positions live up to ~45 days and volatility regimes persist, so 21 understates the SE.
+- Freeze lock: refuse to freeze and refuse the holdout on a dirty tree or without git/commit; replace "any commit voids" with fingerprints (config hash, source hash of `vrp/**/*.py` + `pyproject.toml` + `uv.lock`); docs, notes and tests may change after the freeze.
+- `position_table` with an `end` raises on any position entered before `end` that settled or closed on or after it (`exit_date` is recorded by the engine).
+
 ## Change spec
 
 ### 0. Target branch
@@ -24,7 +30,7 @@ The review found that the headline test confused filter skill with time in the m
 Three answers, all on pre-holdout data from `PRIMARY_SAMPLE_START`, written into README "Hypothesis" before any results:
 1. Does always-sell beat T-bills after costs? Annualized Sharpe of daily excess returns for the equal-capital XLE+XLF+XLK portfolio, one-sided test that it is above zero.
 2. Does the filtered strategy (band_z, k=1) beat T-bills after costs? Same statistic and test.
-3. Primary, "does the signal pick better trades?": among always-sell's positions (bid/ask fills, base costs) entered on or after `PRIMARY_SAMPLE_START` and settled or closed before `HOLDOUT_START`, regress each position's return on premium (position P&L excluding interest, divided by its entry straddle mid premium) on the entry-day band_z as a continuous variable, pooled across XLE, XLF, XLK with ticker fixed effects. Inference: block bootstrap over entry dates (blocks of 21 trading days; all positions entered on a resampled date move together so cross-ticker same-day trades stay paired). The hypothesis passes if the one-sided p-value for a positive slope is below 0.05. Also report the slope's bootstrap SE, the effective number of independent observations, quintile sorts of return-on-premium by band_z (descriptive), the minimum detectable slope at 80% power, and the same regression for SPY alone (secondary).
+3. Primary, "does the signal pick better trades?": among always-sell's positions (bid/ask fills, base costs) entered on or after `PRIMARY_SAMPLE_START` and settled or closed before `HOLDOUT_START`, regress each position's return on premium (position P&L excluding interest, divided by its entry straddle mid premium) on the entry-day band_z as a continuous variable, pooled across XLE, XLF, XLK with ticker fixed effects. Inference: block bootstrap over entry dates (blocks of 63 entry dates per the Decisions section; all positions entered on a resampled date move together so cross-ticker same-day trades stay paired). The hypothesis passes if the one-sided p-value for a positive slope is below 0.05. Also report the slope's bootstrap SE, the effective number of independent observations, quintile sorts of return-on-premium by band_z (descriptive), the minimum detectable slope at 80% power, and the same regression for SPY alone (secondary).
 - Retained but relabelled: the filtered-minus-always Sharpe comparison, described as a joint test of skill and exposure that is uninformative when always-sell's Sharpe is near zero.
 - Holdout: the same three answers computed once on positions entered on or after `HOLDOUT_START`, reported descriptively (sign and size, with stated low power), not pass/fail.
 - New module `vrp/analysis/skill.py` for the regression, the date-block bootstrap and the quintile table; wire into `run_all.py`, the headline tables, and `evaluate_holdout`. Tests: a synthetic world where the signal truly predicts return-on-premium gives a significant positive slope; a no-skill world gives a slope near zero and rejects at about the nominal rate across seeds; resampling keeps same-date positions together.
@@ -37,7 +43,7 @@ Three answers, all on pre-holdout data from `PRIMARY_SAMPLE_START`, written into
 - (#55) Add volatility-matched versions of the tail metrics (filtered scaled to always-sell's realized volatility) and show mean open positions next to every level metric; label raw numbers "at actual exposure".
 - (#56) Replace the pointwise random band with a path-calibrated band (90% of whole shifted paths inside) or show final-value rank only.
 - (#57) Add a robustness spec sizing notional proportional to 1/IV at entry (applies to all strategies; excluded from deflated-Sharpe trials).
-- (#58) Freeze record stores the git commit (and whether the tree was dirty), a hash of `vrp/config.py`, and the grid; `evaluate_holdout` refuses if the commit or config hash differs from the frozen one.
+- (#58) Freeze record stores the git commit, a hash of `vrp/config.py`, a fingerprint of all sources under `vrp/` plus `pyproject.toml`/`uv.lock`, and the grid; freeze and `evaluate_holdout` refuse on a dirty tree or without git, and the holdout refuses if either hash differs (see Decisions).
 - (#61) Crisis table reports the model-mark share of open legs per window; README notes it.
 
 ### 4. Market and data fixes

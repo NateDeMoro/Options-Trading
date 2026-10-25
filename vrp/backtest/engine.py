@@ -277,7 +277,7 @@ class Engine:
                     close = day.settlement_close(ticker, min(pos.expiration, t))
                     book(pos.settle(close, costs.hedge_bps_at(close)))
                     open_pos.remove(pos)
-                    records.append(self._record(pos, "settled"))
+                    records.append(self._record(pos, "settled", t))
                     continue
                 if st is None:
                     if close_today:  # no 15:45 quotes: close at the carried marks, no spread
@@ -285,7 +285,7 @@ class Engine:
                                        costs.hedge_bps_at(pos.spot), "corporate_action",
                                        costs.option_fee_per_contract))
                         open_pos.remove(pos)
-                        records.append(self._record(pos, "corporate_action"))
+                        records.append(self._record(pos, "corporate_action", t))
                         n_corp += 1
                     continue  # no snapshot or spot: carry marks and hedge unchanged
                 prices, ivs, deltas, model = self._mark(pos, st, t, r)
@@ -301,7 +301,7 @@ class Engine:
                                    costs.hedge_bps_at(st.spot), "corporate_action",
                                    costs.option_fee_per_contract))
                     open_pos.remove(pos)
-                    records.append(self._record(pos, "corporate_action"))
+                    records.append(self._record(pos, "corporate_action", t))
                     n_corp += 1
                     continue
                 if i % p.hedge_every == 0:
@@ -388,7 +388,7 @@ class Engine:
         return pos, entry, pos.rehedge(deltas, st.spot, costs.hedge_bps_at(st.spot))
 
     @staticmethod
-    def _record(pos: Straddle, status: str) -> dict:
+    def _record(pos: Straddle, status: str, exit_date=pd.NaT) -> dict:
         return {
             "ticker": pos.ticker, "entry_date": pos.entry_date, "expiration": pos.expiration,
             "strike": pos.strike, "contracts": pos.contracts,
@@ -397,6 +397,6 @@ class Engine:
             "entry_cost": pos.entry_cost, "entry_premium_mid": pos.entry_premium_mid,
             "pnl_option": pos.totals.pnl_option,
             "pnl_hedge": pos.totals.pnl_hedge, "pnl_cost": pos.totals.cost,
-            "pnl_total": pos.totals.pnl_total, "status": status,
+            "pnl_total": pos.totals.pnl_total, "status": status, "exit_date": exit_date,
             "call_assigned": pos.call_assigned, "assigned_date": pos.assigned_date,
         }

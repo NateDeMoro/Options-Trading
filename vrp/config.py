@@ -16,6 +16,11 @@ OPTION_START = dt.date(2016, 1, 1)
 UNDERLYING_START = dt.date(1998, 12, 1)
 # Every date on or after this is locked; only the phase 4 holdout step may read it.
 HOLDOUT_START = dt.date(2024, 7, 1)
+# Skill test (vrp.analysis.skill): bootstrap block length in entry dates, pre-registered at 63
+# (about one holding period of ~30 days and the persistence of volatility regimes, with margin);
+# the slope's p-value is also reported at the sensitivity lengths, which never decide pass/fail.
+SKILL_BLOCK = 63
+SKILL_SENSITIVITY_BLOCKS = (21, 126)
 
 # Special distributions the OCC handled by adjusting option strikes (yfinance records them only as
 # a dividend). Each is a corporate action for the engine (no entry crosses it, open straddles close

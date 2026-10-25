@@ -53,7 +53,8 @@ def _positions(skill_slope=0.0, seed=0, start="2018-04-02", end="2024-06-14"):
         ret = skill_slope * z + rng.normal(scale=1.0, size=len(idx))
         rows.append(pd.DataFrame({"ticker": t, "entry_date": idx, "strategy": "always", "status": "settled",
                                   "contracts": 1.0, "entry_mid_call": 1.0, "entry_mid_put": 1.0,
-                                  "entry_premium_mid": 200.0, "pnl_total": ret * 200.0, "entry_band_z": z}))
+                                  "entry_premium_mid": 200.0, "pnl_total": ret * 200.0, "entry_band_z": z,
+                                  "exit_date": idx + pd.Timedelta(days=10)}))
     return pd.concat(rows, ignore_index=True)
 
 
@@ -318,33 +319,87 @@ def test_freeze_stores_provenance_and_the_grid(tmp_path):
     reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.02})
     rec = robustness.freeze(reg, Spec(), tmp_path / "fr.json")
     prov = rec["provenance"]
-    assert set(prov) == {"git_commit", "git_dirty", "config_hash"}
-    assert len(prov["config_hash"]) == 64 and prov["git_commit"] and isinstance(prov["git_dirty"], bool)
+    assert set(prov) == {"git_commit", "git_dirty", "config_hash", "source_hash"}
     assert len(rec["grid"]["specs"]) == len(robustness.grid_specs()) and "band_z" in rec["grid"]["thresholds"]
     assert json.loads((tmp_path / "fr.json").read_text())["provenance"] == prov
 
 
-def _frozen(tmp_path, monkeypatch, commit="abc", cfg="h1"):
+def test_real_source_hash_is_a_sha256_of_this_checkout():
+    assert len(robustness.source_hash()) == 64 and robustness.source_hash() == robustness.source_hash()
+
+
+def test_source_hash_changes_with_sources_not_with_docs(tmp_path, monkeypatch):
+    (tmp_path / "vrp").mkdir()
+    (tmp_path / "vrp" / "a.py").write_text("x = 1")
+    for n in ("pyproject.toml", "uv.lock", "README.md"):
+        (tmp_path / n).write_text("v1")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "t.py").write_text("t")
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    h = robustness.source_hash()
+    (tmp_path / "README.md").write_text("v2")
+    (tmp_path / "tests" / "t.py").write_text("t2")
+    assert robustness.source_hash() == h
+    for f, text in (("vrp/a.py", "x = 2"), ("uv.lock", "v2"), ("pyproject.toml", "v2")):
+        (tmp_path / f).write_text(text)
+        assert robustness.source_hash() != h
+        h = robustness.source_hash()
+
+
+@pytest.mark.parametrize("bad", [{"git_commit": None, "git_dirty": None}, {"git_commit": "abc", "git_dirty": True},
+                                 {"git_commit": "abc", "git_dirty": None}])
+def test_freeze_refuses_a_dirty_tree_or_missing_git(tmp_path, monkeypatch, bad):
+    reg = Registry(tmp_path / "r.json")
+    reg.record(Spec(), {"sharpe_filtered_daily": 0.01})
+    reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.02})
+    monkeypatch.setattr(robustness, "provenance", lambda: {**_clean(), **bad})
+    with pytest.raises(robustness.HoldoutError, match="dirty"):
+        robustness.freeze(reg, Spec(), tmp_path / "fr.json")
+    assert not (tmp_path / "fr.json").exists()
+
+
+def _clean(**kw):
+    return {"git_commit": "abc", "git_dirty": False, "config_hash": "h1", "source_hash": "s1", **kw}
+
+
+def _frozen(tmp_path, monkeypatch, **kw):
     def runner(spec, n_random=0):
         return _daily(1, spec, n_random, start="2018-01-02", end="2025-06-30")
 
     args = (_forecasts(), _grids(), tmp_path / "t", tmp_path / "f", tmp_path / "r.json",
             tmp_path / "fr.json", tmp_path / "h.json")
-    monkeypatch.setattr(robustness, "provenance",
-                        lambda: {"git_commit": commit, "git_dirty": False, "config_hash": cfg})
+    monkeypatch.setattr(robustness, "provenance", lambda: _clean(**kw))
     run_all.run_analysis(runner, *args, n_random=2, n_boot=20)
     run_all.freeze_choices(tmp_path / "r.json", tmp_path / "fr.json")
     return runner
 
 
-@pytest.mark.parametrize("now", [{"git_commit": "def", "git_dirty": False, "config_hash": "h1"},
-                                 {"git_commit": "abc", "git_dirty": False, "config_hash": "h2"}])
-def test_holdout_refuses_when_the_commit_or_config_hash_changed(tmp_path, monkeypatch, now):
+@pytest.mark.parametrize("now", [_clean(config_hash="h2"), _clean(source_hash="s2")])
+def test_holdout_refuses_when_the_config_or_source_fingerprint_changed(tmp_path, monkeypatch, now):
     runner = _frozen(tmp_path, monkeypatch)
     monkeypatch.setattr(robustness, "provenance", lambda: now)
     with pytest.raises(robustness.HoldoutError, match="changed after freezing"):
         run_all.run_holdout(runner, tmp_path / "fr.json", tmp_path / "r.json", tmp_path / "h.json", n_boot=20)
     assert not (tmp_path / "h.json").exists()  # the one-shot was not used up
+
+
+@pytest.mark.parametrize("now", [_clean(git_dirty=True), _clean(git_commit=None, git_dirty=None)])
+def test_holdout_refuses_a_dirty_tree_or_missing_git(tmp_path, monkeypatch, now):
+    runner = _frozen(tmp_path, monkeypatch)
+    monkeypatch.setattr(robustness, "provenance", lambda: now)
+    with pytest.raises(robustness.HoldoutError, match="dirty"):
+        run_all.run_holdout(runner, tmp_path / "fr.json", tmp_path / "r.json", tmp_path / "h.json", n_boot=20)
+    assert not (tmp_path / "h.json").exists()
+
+
+def test_a_new_commit_with_the_same_fingerprints_does_not_void_the_holdout(tmp_path, monkeypatch):
+    runner = _frozen(tmp_path, monkeypatch)
+    monkeypatch.setattr(robustness, "provenance", lambda: _clean(git_commit="later-docs-commit"))
+    pos = _positions(0.0, start="2024-07-01", end="2025-05-30")
+    r = type("R", (), {"__call__": lambda self, spec, n=0: runner(spec, n),
+                       "positions_for": lambda self, spec: pos})()
+    res = run_all.run_holdout(r, tmp_path / "fr.json", tmp_path / "r.json", tmp_path / "h.json", n_boot=20)
+    assert "answer1_always" in res
 
 
 def test_holdout_refuses_a_freeze_record_without_provenance(tmp_path, monkeypatch):

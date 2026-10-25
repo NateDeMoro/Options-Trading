@@ -41,10 +41,13 @@ one-sided at 5%.
    position's return on premium (position P&L excluding interest, divided by its entry straddle
    mid premium) on the entry-day band z-score as a continuous variable, pooled across XLE, XLF and
    XLK with ticker fixed effects (`vrp/analysis/skill.py`). Inference is a block bootstrap over
-   entry dates (blocks of 21 trading days; every position entered on a resampled date moves
-   together, so same-day trades across tickers stay paired). **The hypothesis passes if the
+   entry dates (blocks of 63 entry dates, a pre-registered constant, `SKILL_BLOCK`: positions live about a
+   month and volatility regimes persist, so shorter blocks understate the standard error; every
+   position entered on a resampled date moves together, so same-day trades across tickers stay
+   paired). The pre-holdout test refuses any position that settled or closed on or after
+   `HOLDOUT_START`. **The hypothesis passes if the
    one-sided p-value for a positive slope is below 0.05.** Also reported: the slope's bootstrap
-   SE, the effective number of independent observations, quintile sorts of return on premium by
+   SE, the p-value at blocks of 21 and 126 (sensitivity only, never the decision), the effective number of independent observations, quintile sorts of return on premium by
    band z-score (descriptive), the minimum detectable slope at 80% power, and the same regression
    for SPY alone (secondary). Because the sample is always-sell's own trades, the filter's reduced
    time in the market cannot drive the result.
@@ -144,9 +147,11 @@ straddle fails the flags is skipped and logged.
    of open legs priced by the model rather than a quote (in the March 2020 crash most legs on
    some tickers are model-marked, because strikes moved outside the downloaded +/-15% window, so
    crisis drawdown and CVaR rest largely on model prices). Every variant run is written to a
-   registry; freezing locks the chosen spec, the registry, the git commit (and whether the tree was
-   dirty), a hash of `vrp/config.py` and the grid, and the holdout refuses to run if the registry,
-   the commit or the config hash changes afterwards.
+   registry; freezing locks the chosen spec, the registry, the git commit, a hash of `vrp/config.py`,
+   a fingerprint of all Python sources under `vrp/` plus `pyproject.toml` and `uv.lock`, and the
+   grid. Both the freeze and the holdout refuse on a dirty tree or without git, and the holdout
+   refuses if the registry, the config hash or the source fingerprint changed; docs, notes and
+   tests may change after the freeze without voiding it.
 
 ## Results
 

@@ -79,7 +79,7 @@ def test_effective_n_and_minimum_detectable_slope():
     z, shock = np.repeat(rng.normal(size=400), 3), np.repeat(rng.normal(size=400), 3)
     base = _world(0.0, n_dates=400)
     clustered = base.assign(band_z=z, ret=shock + rng.normal(scale=0.3, size=1200))
-    assert skill.skill_test(clustered, n_boot=400, seed=2)["n_eff"] < 0.6 * 1200
+    assert skill.skill_test(clustered, n_boot=400, block=21, seed=2)["n_eff"] < 0.6 * 1200
 
 
 def test_quintile_table_rises_with_a_skilled_signal():
@@ -93,7 +93,8 @@ def _positions(df, status="settled"):
     return pd.DataFrame({
         "ticker": df["ticker"], "entry_date": df["entry_date"], "strategy": "always",
         "status": status, "contracts": 1.0, "entry_mid_call": 1.0, "entry_mid_put": 1.5,
-        "pnl_total": df["ret"] * 250.0, "entry_band_z": df["band_z"]})
+        "pnl_total": df["ret"] * 250.0, "entry_band_z": df["band_z"],
+        "exit_date": df["entry_date"] + pd.Timedelta(days=10)})
 
 
 def test_position_table_filters_and_computes_return_on_premium():
@@ -106,8 +107,33 @@ def test_position_table_filters_and_computes_return_on_premium():
     assert len(out) == len(df) - 3
     ok = skill.position_table(_positions(df))
     assert np.allclose(ok["ret"], df.sort_values(["entry_date", "ticker"])["ret"])  # 250 / (2.5 * 100)
-    cut = skill.position_table(_positions(df), start=df["entry_date"].iloc[30], end=df["entry_date"].iloc[-3])
-    assert cut["entry_date"].min() >= df["entry_date"].iloc[30] and cut["entry_date"].max() < df["entry_date"].iloc[-3]
+    pos = _positions(df).assign(exit_date=lambda d: d["entry_date"] + pd.Timedelta(days=1))
+    cut = skill.position_table(pos, start=df["entry_date"].iloc[30], end=df["entry_date"].iloc[-3] + pd.Timedelta(days=30))
+    assert cut["entry_date"].min() >= df["entry_date"].iloc[30] and cut["entry_date"].max() < df["entry_date"].iloc[-3] + pd.Timedelta(days=30)
+
+
+def test_position_table_refuses_positions_that_exit_on_or_after_the_end():
+    df = _world(0.0, n_dates=20)
+    end = df["entry_date"].iloc[10]
+    pos = _positions(df)
+    with pytest.raises(ValueError, match="cannot enter the pre-holdout"):
+        skill.position_table(pos.assign(exit_date=end), end=end)
+    # an open position (the engine's pre-holdout cut) is dropped, not refused; a late entry is out of scope
+    ok = skill.position_table(pos.assign(exit_date=lambda d: d["entry_date"] + pd.Timedelta(days=1),
+                                        status=lambda d: np.where(d["entry_date"] >= end - pd.Timedelta(days=3), "open", "settled")),
+                              end=end)
+    assert len(ok) > 0
+    with pytest.raises(ValueError, match="exit_date"):
+        skill.position_table(pos.drop(columns="exit_date"), end=end)
+
+
+def test_skill_block_is_the_preregistered_63_with_21_and_126_as_sensitivity():
+    from vrp import config
+    assert skill.BLOCK == config.SKILL_BLOCK == 63 and config.SKILL_SENSITIVITY_BLOCKS == (21, 126)
+    df = pd.concat([_world(0.3, n_dates=300)], ignore_index=True)
+    rows, _ = skill.skill_tables(_positions(df), n_boot=100, seed=0)
+    r = rows.iloc[0]
+    assert r["block"] == 63 and np.isfinite(r["p_block_21"]) and np.isfinite(r["p_block_126"])
 
 
 def test_skill_tables_pool_the_three_etfs_and_report_spy_separately():
