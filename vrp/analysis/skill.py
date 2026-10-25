@@ -140,6 +140,10 @@ def skill_test(df: pd.DataFrame, n_boot: int = 2000, block: int = BLOCK, seed: i
     slope = fe_slope(df)
     draws = bootstrap_slopes(df, n_boot, block, seed)
     draws = draws[np.isfinite(draws)]
+    if not np.isfinite(slope) or len(draws) < 2:
+        return {"slope": nan, "se": nan, "p_value": nan, "n_positions": int(len(df)),
+                "n_dates": int(df["entry_date"].nunique()), "n_eff": nan, "mde_slope": nan,
+                "block": block, "n_boot": 0}
     se = float(draws.std(ddof=1))
     p = float((1 + np.sum(draws - draws.mean() >= slope - 1e-12)) / (1 + len(draws)))
     se_iid = _iid_se(df, slope)

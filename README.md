@@ -9,7 +9,7 @@ a random-entry baseline. The result is reported whether it is positive or negati
 
 Code, tests and the analysis pipeline are complete. The real-data runs (pre-holdout results and the
 one-time holdout check) have not been run yet, so the results section below is empty on purpose.
-No number in this README comes from a backtest.
+No number in the results section comes from a backtest; figures in the hypothesis and limitations text come from the third review's diagnostics.
 
 ## Hypothesis (fixed before any results)
 
