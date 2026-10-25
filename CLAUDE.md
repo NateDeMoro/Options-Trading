@@ -19,6 +19,10 @@ Volatility-selling backtest on sector ETF options (HAR-RV forecast vs implied vo
 | `vrp/vol/implied.py`, `surface.py` | changing BS/IV inversion, implied forward, 15:45 spot, 30-day ATM IV or the IV grid |
 | `vrp/vol/evaluate.py`, `vrp/signal.py` | changing forecast scoring or the signal variants (band_z k=1 is the primary) |
 | `vrp/vol/build.py` | running phase 2: `uv run python -m vrp.vol.build [--tickers ..]` (pre-holdout only) |
+| `vrp/backtest/selection.py`, `costs.py`, `margin.py` | changing which straddle is sold, fill modes/commissions/hedge cost, or the CBOE margin rule |
+| `vrp/backtest/position.py`, `cash.py` | changing a straddle's life (marks, hedge, settlement, assignment) or T-bill interest on cash |
+| `vrp/backtest/engine.py`, `strategies.py` | changing the daily ladder loop, the look-ahead/holdout guard, or filtered/always/random strategies |
+| `vrp/backtest/build.py` | running phase 3: `uv run python -m vrp.backtest.build [--strategies ..] [--fill ..] [--zero-costs] ...` (pre-holdout only) |
 | `tests/synthetic.py` | needing seeded GBM paths or a Black-Scholes chain in tests |
 | `tests/`, `pytest.ini` | adding tests; `-m live` runs ThetaData tests (skipped by default and in CI) |
 | `.github/workflows/tests.yml` | changing CI (uv sync + pytest, no live tests) |
