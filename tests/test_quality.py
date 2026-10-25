@@ -84,7 +84,7 @@ def test_stale_flag_never_uses_later_days():
 
 
 def test_parity_outlier_flagged_only_when_outside_pair_width():
-    c = parity_chain(offsets={52.0: 0.5})  # pair width is 0.2 (two 0.1-wide quotes)
+    c = parity_chain(offsets={52.0: 1.0})  # tolerance is max(3 x 0.2, 0.5) = 0.6
     out = _flag(c)
     assert _row(out, 52.0, "C").flag_parity and _row(out, 52.0, "P").flag_parity
     assert not out[out.strike != 52.0]["flag_parity"].any()
@@ -145,3 +145,19 @@ def test_summary_shares_by_ticker_year():
     assert {"ticker", "year", "n_quotes", "share_flag_any", "median_rel_spread"} <= set(s.columns)
     assert s.iloc[0]["n_quotes"] == 10
     assert s.iloc[0]["share_flag_zero"] == pytest.approx(0.1)
+
+
+def test_parity_width_multiple_binds_when_larger_than_forward_floor():
+    # wide quotes: pair width 2.0, tolerance 3 x 2.0 = 6.0 > 1% of 50 = 0.5
+    inside = parity_chain(half_spread=0.5, offsets={52.0: 5.0})   # dev 5.0 < 6.0
+    outside = parity_chain(half_spread=0.5, offsets={52.0: 7.0})  # dev 7.0 > 6.0
+    assert not _flag(inside)["flag_parity"].any()
+    assert _flag(outside)[lambda d: d.strike == 52.0]["flag_parity"].all()
+
+
+def test_parity_forward_floor_binds_when_larger_than_width_multiple():
+    # tight quotes: half_spread 0.025 gives pair width 0.1, 3 x 0.1 = 0.3 < floor 1% of 50 = 0.5
+    inside = parity_chain(half_spread=0.025, offsets={52.0: 0.45})   # dev 0.45 < 0.5
+    outside = parity_chain(half_spread=0.025, offsets={52.0: 0.6})   # dev 0.6 > 0.5
+    assert not _flag(inside)["flag_parity"].any()
+    assert _flag(outside)[lambda d: d.strike == 52.0]["flag_parity"].all()

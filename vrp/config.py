@@ -21,6 +21,8 @@ MAX_DTE = 60
 MONEYNESS_WINDOW = 0.15  # keep strikes within forward +/- 15%
 MAX_REL_SPREAD = 0.5  # (ask - bid) / mid above this is flagged
 STALE_DAYS = 3  # consecutive days of unchanged bid/ask with zero prior-day volume
+PARITY_WIDTH_MULT = 3.0  # parity tolerance: this multiple of the pair's bid/ask width ...
+PARITY_FORWARD_FLOOR = 0.01  # ... or this share of the forward, whichever is larger
 MIN_PARITY_STRIKES = 3  # strikes needed per expiry to judge a parity outlier
 
 FETCH_RETRIES = 3

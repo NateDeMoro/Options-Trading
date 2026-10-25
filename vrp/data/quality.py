@@ -51,7 +51,8 @@ def _parity(chain: pd.DataFrame, rate) -> pd.Series:
     grp = pair.groupby(level=["date", "ticker", "expiration"])
     pair["med"] = grp["fwd"].transform("median")
     pair["n"] = grp["fwd"].transform("size")
-    bad = pair[(pair["n"] >= config.MIN_PARITY_STRIKES) & ((pair["fwd"] - pair["med"]).abs() > pair["width"])]
+    tol = np.maximum(config.PARITY_WIDTH_MULT * pair["width"], config.PARITY_FORWARD_FLOOR * pair["med"])
+    bad = pair[(pair["n"] >= config.MIN_PARITY_STRIKES) & ((pair["fwd"] - pair["med"]).abs() > tol)]
     if bad.empty:
         return out
     bad_keys = set(bad.index)
