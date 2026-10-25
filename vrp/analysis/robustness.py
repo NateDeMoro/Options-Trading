@@ -164,7 +164,7 @@ def source_hash() -> str:
     h = hashlib.sha256()
     for f in files:
         if f.exists():
-            h.update(f.relative_to(config.ROOT).as_posix().encode() + b"\0" + f.read_bytes() + b"\0")
+            h.update(f.relative_to(config.ROOT).as_posix().encode() + b"\0" + f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return h.hexdigest()
 
 

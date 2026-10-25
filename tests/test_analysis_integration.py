@@ -300,6 +300,7 @@ def test_inference_table_carries_every_pre_registered_answer(tmp_path):
     assert "PRIMARY" in skill_row["note"] and "uninformative" in _test_row(inf, "filtered_minus_always")["note"]
     null = run_all.inference_table(d, reg, n_boot=50, positions=_positions(0.0, seed=7))
     assert not bool(_test_row(null, "skill_pooled")["passes"])
+    assert {"p_block_21", "p_block_126"} <= set(run_all.inference_table(d, reg, n_boot=50, positions=_positions(0.4)).columns)
     assert "skill_pooled" not in set(run_all.inference_table(d, reg, n_boot=20)["test"])  # no positions
 
 

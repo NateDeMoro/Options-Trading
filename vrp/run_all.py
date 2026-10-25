@@ -10,8 +10,8 @@ Open when changing the pipeline order, the analysis tables/figures written, or t
 holdout steps. Data downloads need the reader's own ThetaData key (phase 1); everything after
 reads cached parquet. The analysis stage sweeps the robustness grid (recording every variant in
 the registry), writes tables to data/results/tables and figures to figures/. `--freeze` stores the
-chosen spec, the registry digest, the git commit, the config hash and the grid; `--run-holdout` then evaluates the frozen spec on dates on or
-after HOLDOUT_START exactly once (it refuses if the registry, the commit or the config hash changed after freezing). Once a
+chosen spec, the registry digest, the git commit, the config and source hashes and the grid (refusing on a dirty tree); `--run-holdout` then evaluates the frozen spec on dates on or
+after HOLDOUT_START exactly once (it refuses if the registry, the config hash or the source fingerprint changed after freezing, or the tree is dirty). Once a
 freeze record exists, re-running the analysis stage reuses the stored grid and never touches the
 registry.
 """
@@ -80,6 +80,7 @@ def _random_rank(daily: pd.DataFrame, strategy: str, sf: float) -> tuple[float, 
 
 
 INFERENCE_COLUMNS = ["test", "estimate", "se", "p_value", "ci_low_1s", "n_obs", "n_eff", "mde",
+                     *[f"p_block_{b}" for b in config.SKILL_SENSITIVITY_BLOCKS],
                      "passes", "sharpe_filtered", "sharpe_always", "n_trials", "sr0_daily",
                      "dsr_n_obs", "dsr", "rank_share", "n_random", "note"]
 

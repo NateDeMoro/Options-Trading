@@ -123,6 +123,8 @@ def test_position_table_refuses_positions_that_exit_on_or_after_the_end():
                                         status=lambda d: np.where(d["entry_date"] >= end - pd.Timedelta(days=3), "open", "settled")),
                               end=end)
     assert len(ok) > 0
+    with pytest.raises(ValueError, match="need an exit_date"):
+        skill.position_table(pos.assign(exit_date=pd.NaT), end=end)
     with pytest.raises(ValueError, match="exit_date"):
         skill.position_table(pos.drop(columns="exit_date"), end=end)
 

@@ -39,9 +39,12 @@ def position_table(positions: pd.DataFrame, start=None, end=None) -> pd.DataFram
     if end is not None:
         if "exit_date" not in p:
             raise ValueError("positions need an exit_date to be checked against the end of the sample")
+        closed = ~p["status"].eq("open").to_numpy()
+        if bool((pd.isna(p["exit_date"]).to_numpy() & closed).any()):
+            raise ValueError("settled or closed positions need an exit_date")
         late = pd.DatetimeIndex(p["exit_date"]).normalize() >= pd.Timestamp(end)
         early = pd.DatetimeIndex(p["entry_date"]).normalize() < pd.Timestamp(end)
-        if bool((late & early & ~p["status"].eq("open").to_numpy()).any()):
+        if bool((late & early & closed).any()):
             raise ValueError(f"positions settled or closed on or after {pd.Timestamp(end).date()} "
                              "cannot enter the pre-holdout skill test")
     premium = (p["entry_premium_mid"] if "entry_premium_mid" in p else
