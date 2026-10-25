@@ -14,6 +14,12 @@ Volatility-selling backtest on sector ETF options (HAR-RV forecast vs implied vo
 | `vrp/data/fetch_underlying.py`, `fetch_rates.py` | changing yfinance OHLC/splits or the FRED T-bill rate |
 | `vrp/data/quality.py` | changing quote flags, coverage check or the quality summary |
 | `vrp/data/build.py` | running phase 1: `uv run python -m vrp.data.build [--tickers ..] [--start ..] [--end ..]` |
+| `vrp/vol/realized.py`, `har.py` | changing realized-vol estimators, the forward target, or the HAR spec/fit |
+| `vrp/vol/walkforward.py` | changing monthly refits, the 21-row gap, the t-1 lag or the forecast-error band |
+| `vrp/vol/implied.py`, `surface.py` | changing BS/IV inversion, implied forward, 15:45 spot, 30-day ATM IV or the IV grid |
+| `vrp/vol/evaluate.py`, `vrp/signal.py` | changing forecast scoring or the signal variants (band_z k=1 is the primary) |
+| `vrp/vol/build.py` | running phase 2: `uv run python -m vrp.vol.build [--tickers ..]` (pre-holdout only) |
+| `tests/synthetic.py` | needing seeded GBM paths or a Black-Scholes chain in tests |
 | `tests/`, `pytest.ini` | adding tests; `-m live` runs ThetaData tests (skipped by default and in CI) |
 | `.github/workflows/tests.yml` | changing CI (uv sync + pytest, no live tests) |
 | `.env` | never commit; holds `THETADATA_API_KEY` (read by `thetadata.ThetaClient`) |
