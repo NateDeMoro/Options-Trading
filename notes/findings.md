@@ -59,3 +59,4 @@ Status: fixed = merged or on a fix branch; open = known, not yet fixed; accepted
 | 28 | Signal variants scored over different start dates | Full code review | Robustness table and deflated-Sharpe trial variance distorted | Common start date | fixed |
 | 29 | One-sided p-value next to a two-sided interval; p-values could print as exactly 0 | Full code review | Inconsistent or overstated significance | Consistent sidedness and a +1 correction | fixed |
 | 31 | Hedge financing at the plain T-bill rate (no borrow spread); margin reported but not enforced | Full code review | Mildly optimistic | Stated in README limitations | accepted (documented in README) |
+| 32 | Coverage report mixed date formats (`2016-03-24` vs `2016-09-19 00:00:00`) when merging per-ticker runs | Full download | Cosmetic; risks mismatched joins if the file is read programmatically | Normalize dates when merging | open |
