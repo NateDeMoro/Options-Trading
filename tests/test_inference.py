@@ -68,3 +68,56 @@ def test_expected_max_sharpe_grows_with_trials_and_dispersion():
     assert inference.expected_max_sharpe(10, 0.01) < inference.expected_max_sharpe(100, 0.01)
     assert inference.expected_max_sharpe(10, 0.01) < inference.expected_max_sharpe(10, 0.04)
     assert inference.expected_max_sharpe(1, 0.01) == 0.0
+
+
+def _ar1(phi, n=2000, seed=0):
+    rng = np.random.default_rng(seed)
+    e = rng.normal(size=n + 200)
+    x = np.zeros(n + 200)
+    for i in range(1, n + 200):
+        x[i] = phi * x[i - 1] + e[i]
+    return x[200:]
+
+
+def test_politis_white_estimate_rises_with_persistence_and_is_near_one_for_white_noise():
+    mean = lambda phi: np.mean([inference.optimal_block_length(_ar1(phi, seed=s)) for s in range(12)])
+    b = {phi: mean(phi) for phi in (0.0, 0.3, 0.5, 0.7, 0.9)}
+    assert b[0.0] < 2.5
+    assert b[0.0] < b[0.3] < b[0.5] < b[0.7] < b[0.9]
+    # theory for AR(1) with the stationary bootstrap: (2 phi / ((1 - phi)(1 + phi)))^(2/3) n^(1/3)
+    for phi in (0.5, 0.9):
+        theory = (2 * phi / ((1 - phi) * (1 + phi))) ** (2 / 3) * 2000 ** (1 / 3)
+        assert b[phi] == pytest.approx(theory, rel=0.3)
+
+
+def test_block_length_cap_is_the_politis_white_cap_not_sqrt_n():
+    x = _ar1(0.97, n=3000, seed=1)
+    cap = np.ceil(min(3 * np.sqrt(3000), 3000 / 3))
+    got = inference.optimal_block_length(x)
+    assert 1.0 <= got <= cap and got > np.sqrt(3000)  # a sqrt(n) cap would clip this series
+
+
+def test_bootstrap_p_value_is_never_exactly_zero_and_has_one_sided_bound():
+    base = _noise(1500, seed=2)
+    out = inference.bootstrap_sharpe_diff(base + 0.01, base, n_boot=100, seed=3)
+    assert out["p_value"] == pytest.approx(1 / 101)  # +1 correction: (1 + 0) / (1 + draws)
+    assert out["ci_low_1s"] > 0 and out["ci_low_1s"] >= out["ci_low"]  # one-sided bound is tighter
+
+
+def test_deflated_sharpe_no_longer_contradicts_the_bootstrap_when_skipped_trades_pay():
+    """The filter skips profitable but wild trades: higher Sharpe than always-sell, negative active mean."""
+    rng = np.random.default_rng(0)
+    n = 2000
+    skip = rng.random(n) < 0.3
+    trade = np.where(skip, rng.normal(0.0003, 0.03, n), rng.normal(0.0008, 0.005, n))
+    idx = pd.bdate_range("2016-01-04", periods=n)
+    always = pd.Series(trade, index=idx)
+    filtered = pd.Series(np.where(skip, 0.0, trade), index=idx)
+    boot = inference.bootstrap_sharpe_diff(filtered, always, n_boot=300, seed=1)
+    assert boot["diff"] > 0 and boot["p_value"] < 0.05
+    assert (filtered - always).mean() < 0  # the skipped trades earned money
+    wrong = inference.deflated_from_series(filtered - always, 10, 0.0001)  # the old input
+    right = inference.deflated_from_series(filtered, 10, 0.0001)
+    assert wrong["dsr"] < 0.5 < 0.95 < right["dsr"]
+    assert right["sr_daily"] == pytest.approx(filtered.mean() / filtered.std(ddof=1))
+    assert right["n_trials"] == 10

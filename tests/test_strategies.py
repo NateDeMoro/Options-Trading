@@ -52,3 +52,22 @@ def test_random_matches_entry_rate_and_is_reproducible():
     assert picks == [d for d in DAYS if b.should_sell("XLE", d)]
     c = strategies.RandomSell(f, seed=4)
     assert picks != [d for d in DAYS if c.should_sell("XLE", d)]
+
+
+def test_random_matches_given_realized_entries_not_the_signal_count():
+    f = strategies.signal_frame(_signals(), 0.5)
+    assert f["sell"].sum() > 20
+    a = strategies.RandomSell(f, seed=3, entries={"XLE": 17})
+    assert sum(a.should_sell("XLE", d) for d in DAYS) == 17
+    b = strategies.RandomSell(f, seed=3, entries={})
+    assert sum(b.should_sell("XLE", d) for d in DAYS) == 0
+
+
+def test_random_draws_only_from_enterable_days():
+    f = strategies.signal_frame(_signals(), 0.5)
+    enterable = {"XLE": set(DAYS[20:60])}
+    a = strategies.RandomSell(f, seed=3, entries={"XLE": 25}, enterable=enterable)
+    picks = [d for d in DAYS if a.should_sell("XLE", d)]
+    assert len(picks) == 25 and set(picks) <= enterable["XLE"]
+    b = strategies.RandomSell(f, seed=3, entries={"XLE": 25}, enterable={})
+    assert not any(b.should_sell("XLE", d) for d in DAYS)

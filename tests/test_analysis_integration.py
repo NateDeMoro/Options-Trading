@@ -153,6 +153,7 @@ def test_holdout_vol_rebuild_leaves_pre_holdout_forecasts_and_iv_unchanged(tmp_p
                         lambda tickers, **kw: seen.update(kw) or (lambda spec, n=0: pd.DataFrame()))
     run_all.make_holdout_runner(["SPY"], inputs_dir=tmp_path / "hin", **paths)(Spec(), 0)
     assert seen["holdout"] == run_all.FAR_FUTURE and seen["tag"] == "holdout"
+    assert seen["start"] == config.HOLDOUT_START  # no position opened before it is simulated
 
     pre_fc, pre_iv = pd.read_parquet(tmp_path / "fc.parquet"), pd.read_parquet(tmp_path / "iv.parquet")
     new_fc = pd.read_parquet(tmp_path / "hin" / "forecasts.parquet")
@@ -167,3 +168,67 @@ def test_holdout_vol_rebuild_leaves_pre_holdout_forecasts_and_iv_unchanged(tmp_p
     assert (both.loc[known, "realized_fwd"] == both.loc[known, "realized_fwd_pre"]).all()
     pd.testing.assert_frame_equal(new_iv[new_iv["date"] < holdout].reset_index(drop=True),
                                   pre_iv.reset_index(drop=True), check_exact=True)
+
+
+def test_primary_and_sweep_share_one_common_start_and_dsr_uses_filtered_sharpes(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "PRIMARY_SAMPLE_START", pd.Timestamp("2018-04-02").date())
+    late = {"band_z>2": "2018-04-02"}  # one spec only gets a defined signal later
+
+    def runner(spec, n_random=0):
+        d = _daily(zlib.crc32(spec.id.encode()) % 1000, spec, n_random)
+        start = pd.Timestamp(late.get(f"{spec.variant}>{spec.threshold:g}", "2018-01-02"))
+        d.loc[(d["strategy"] == "always") & (d["date"] < start), "n_entries"] = 0
+        return d
+
+    tables = tmp_path / "t"
+    run_all.run_analysis(runner, _forecasts(), _grids(), tables, tmp_path / "f", tmp_path / "r.json",
+                         tmp_path / "fr.json", tmp_path / "h.json", n_random=4, n_boot=20)
+    grid = pd.read_csv(tables / "robustness_grid.csv", parse_dates=["common_start"])
+    assert (grid["common_start"] == pd.Timestamp("2018-04-02")).all()
+    reg = Registry(tmp_path / "r.json")
+    assert {e["n_obs"] for e in reg.entries} == {len(pd.bdate_range("2018-04-02", "2024-06-28"))}
+    inf = pd.read_csv(tables / "inference.csv").iloc[0]
+    assert inf["n_obs"] == len(pd.bdate_range("2018-04-02", "2024-06-28"))  # the primary too
+    # trial variance comes from the registry's filtered daily Sharpes
+    sr = [e["sharpe_filtered_daily"] for e in reg.entries]
+    assert reg.trial_variance() == pytest.approx(np.var(sr, ddof=1))
+    assert inf["sr0_daily"] == pytest.approx(
+        run_all.inference.expected_max_sharpe(reg.n_variants(), reg.trial_variance()))
+    # random-sell share carries the +1 correction: never exactly zero
+    assert 0 < inf["share_random_at_or_above_filtered"] <= 1
+    assert inf["ci_low_1s"] <= inf["diff"]
+
+
+def test_inference_table_deflates_the_filtered_sharpe_not_the_active_series(tmp_path):
+    spec = Spec()
+    d = _daily(3, spec, n_random=3, edge=0.001)
+    reg = Registry(tmp_path / "r.json")
+    reg.record(spec, robustness.variant_metrics(d, "COMBINED"))
+    reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.01})
+    inf = run_all.inference_table(d, reg, n_boot=20).iloc[0]
+    f = robustness.returns(d, "filtered")
+    assert inf["sr_daily"] == pytest.approx(f.mean() / f.std(ddof=1))
+
+
+def test_adding_a_variant_does_not_move_the_primarys_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "PRIMARY_SAMPLE_START", pd.Timestamp("2018-04-02").date())
+    late_spec = Spec(variant="premium_z", threshold=2.0)
+
+    def runner(spec, n_random=0):
+        d = _daily(zlib.crc32(spec.id.encode()) % 1000, spec, n_random)
+        if spec == late_spec:  # a longer warm-up: no entries until much later
+            d.loc[(d["strategy"] == "always") & (d["date"] < "2019-06-03"), "n_entries"] = 0
+        return d
+
+    starts = []
+    for name, extra in (("small", []), ("big", [late_spec])):
+        monkeypatch.setattr(robustness, "grid_specs", lambda extra=extra: [Spec(), Spec(threshold=2.0)] + extra)
+        tables = tmp_path / name
+        run_all.run_analysis(runner, _forecasts(), _grids(), tables, tmp_path / f"f{name}",
+                             tmp_path / f"{name}.json", tmp_path / f"fr{name}.json",
+                             tmp_path / f"h{name}.json", n_random=2, n_boot=20)
+        grid = pd.read_csv(tables / "robustness_grid.csv", parse_dates=["common_start"])
+        inf = pd.read_csv(tables / "inference.csv").iloc[0]
+        starts.append((grid["common_start"].unique().tolist(), inf["n_obs"]))
+    assert starts[0] == starts[1]
+    assert starts[0][0] == [pd.Timestamp("2018-04-02")]

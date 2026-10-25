@@ -47,6 +47,14 @@ class TradingCalendar:
         """Use when building the calendar for a range of years from ThetaData (cached)."""
         return cls.from_frames([load_year(client, y, cache_dir) for y in range(start_year, end_year + 1)])
 
+    @classmethod
+    def from_cache(cls, cache_dir: Path = config.RAW_CALENDAR):
+        """Use for the holiday-aware calendar from the phase 1 cache; raises if nothing is cached."""
+        files = sorted(Path(cache_dir).glob("*.parquet"))
+        if not files:
+            raise FileNotFoundError(f"no cached calendar in {cache_dir}; run phase 1 (vrp.data.build)")
+        return cls.from_frames([pd.read_parquet(f) for f in files])
+
     def is_trading_day(self, d: dt.date) -> bool:
         """Use when checking whether a date is a weekday that is not a full close."""
         return d.weekday() < 5 and d not in self.full_closes

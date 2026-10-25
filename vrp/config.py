@@ -4,7 +4,10 @@ Open when changing tickers, date range, the holdout date, snapshot timing, quote
 data paths.
 """
 import datetime as dt
+import math
 from pathlib import Path
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -74,3 +77,16 @@ COMBINED_TICKERS = ["XLE", "XLF", "XLK"]  # equal-capital primary portfolio (SPY
 DAILY_PNL = RESULTS / "daily_pnl.parquet"
 POSITIONS = RESULTS / "positions.parquet"
 SKIPPED_DAYS = RESULTS / "skipped_days.parquet"
+
+# Fixed start of the analysis sample (primary and every sweep spec), set before any results from the
+# registered grid's longest signal warm-up so grid composition cannot move it. Warm-up, in trading
+# days after the first option snapshot (OPTION_START): premium_z needs a full-enough window of
+# spreads (ceil(PREMIUM_MIN_FRAC * PREMIUM_WINDOW) - 1 days after the first spread) and the error
+# band needs BAND_MIN_ERRORS errors that closed HAR_HORIZON days ago; the longest is premium_z.
+# The HAR fit itself is trained on the underlying history from 1998, so it adds no delay.
+# HOLIDAY_ALLOWANCE_DAYS pads the weekday count for market holidays so the start is never earlier
+# than the first day every spec can trade (a few idle days would otherwise dilute Sharpe ratios).
+SIGNAL_WARMUP_DAYS = max(math.ceil(PREMIUM_MIN_FRAC * PREMIUM_WINDOW) - 1, BAND_MIN_ERRORS + HAR_HORIZON)
+HOLIDAY_ALLOWANCE_DAYS = 10
+PRIMARY_SAMPLE_START = dt.date.fromisoformat(str(np.busday_offset(
+    OPTION_START.isoformat(), SIGNAL_WARMUP_DAYS + HOLIDAY_ALLOWANCE_DAYS, roll="forward")))

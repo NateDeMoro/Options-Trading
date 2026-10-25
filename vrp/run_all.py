@@ -59,16 +59,18 @@ def headline_table(daily: pd.DataFrame) -> pd.DataFrame:
 
 
 def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int) -> pd.DataFrame:
-    """Use for the primary test: bootstrap of the Sharpe difference, deflated Sharpe, random rank."""
+    """Use for the primary tests: paired bootstrap of filtered minus always-sell Sharpe; deflated
+    Sharpe of the filtered strategy's own Sharpe (trials and variance from the registry's filtered
+    Sharpes); and the random-sell rank (share at or above the filter, with a +1 correction)."""
     f = robustness.returns(daily, "filtered")
     a = robustness.returns(daily, "always")
     boot = inference.bootstrap_sharpe_diff(f, a, n_boot=n_boot)
-    dsr = inference.deflated_from_series(robustness.active_series(daily), max(registry.n_variants(), 1),
-                                         registry.trial_variance())
+    dsr = inference.deflated_from_series(f, max(registry.n_variants(), 1), registry.trial_variance())
     rnd = daily[(daily["strategy"] == "random") & (daily["ticker"] == "COMBINED")]
     sr_rand = [metrics.sharpe(g.set_index("date")["ret_excess"]) for _, g in rnd.groupby("params")]
     sf = metrics.sharpe(f)
-    share = float((pd.Series(sr_rand) >= sf).mean()) if sr_rand and np.isfinite(sf) else float("nan")
+    share = (float((1 + (pd.Series(sr_rand) >= sf).sum()) / (1 + len(sr_rand)))
+             if sr_rand and np.isfinite(sf) else float("nan"))
     return pd.DataFrame([{"sharpe_filtered": sf, "sharpe_always": metrics.sharpe(a), **boot, **dsr,
                           "n_random": len(sr_rand), "share_random_at_or_above_filtered": share}])
 
@@ -85,12 +87,16 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
     registry = Registry(registry_path)
     frozen = Path(freeze_path).exists()
     grid_path = tables_dir / "robustness_grid.csv"
-    primary = robustness.trim_to_analysis(_primary_rows(run_fn(PRIMARY, n_random), PRIMARY))
+    primary = _primary_rows(run_fn(PRIMARY, n_random), PRIMARY)
+    sample_start = pd.Timestamp(config.PRIMARY_SAMPLE_START)  # fixed in config, not from the grid
     if frozen and grid_path.exists():
         grid = pd.read_csv(grid_path)  # the registry is locked; reuse the stored sweep
+        if "common_start" in grid:
+            grid["common_start"] = pd.to_datetime(grid["common_start"])
     else:
-        grid = robustness.run_sweep(robustness.grid_specs(), run_fn, registry)
+        grid = robustness.run_sweep(robustness.grid_specs(), run_fn, registry, start=sample_start)
         grid.to_csv(grid_path, index=False)
+    primary = robustness.trim_from(primary, sample_start)  # the same start as every sweep spec
     holdout_done = Path(holdout_path).exists()
     full = primary
     if holdout_done:
@@ -128,11 +134,13 @@ def run_holdout(run_fn, freeze_path, registry_path, result_path, n_boot: int = 2
 
 # ---- real-data wiring --------------------------------------------------------------------------
 
-def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch=SWEEP_DIR, **paths):
+def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch=SWEEP_DIR,
+                start=None, **paths):
     """Use for the real run_fn(spec, n_random=0): the phase 3 backtest for one spec.
 
     The primary spec with random draws writes the canonical data/results outputs; sweep specs
-    write scratch files under `scratch` (data/results/sweep). `holdout` is the date the dated view cuts at.
+    write scratch files under `scratch` (data/results/sweep). `holdout` is the date the dated view cuts at;
+    `start` is the first simulated day (the holdout run starts at HOLDOUT_START).
     """
     from vrp.backtest import build
 
@@ -144,14 +152,15 @@ def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch
                {"out_daily": d / "daily.parquet", "out_positions": d / "pos.parquet",
                 "out_skips": d / "skips.parquet"})
         daily, _, _ = build.run(tickers, names, spec.cost_model(), spec.variant, spec.threshold,
-                                n_random, spec.hedge_every, holdout=holdout, **paths, **out)
+                                n_random, spec.hedge_every, holdout=holdout, start=start, **paths, **out)
         return daily
 
     return run_fn
 
 
 def make_holdout_runner(tickers, inputs_dir=None, **paths):
-    """Use for the one holdout run: rebuild forecasts and IV past the holdout, then backtest.
+    """Use for the one holdout run: rebuild forecasts and IV past the holdout, then backtest from HOLDOUT_START
+    (positions opened earlier are never simulated, so none of their P&L enters the holdout).
 
     Phase 2 outputs are pre-holdout only, so this extends them into a separate directory; the
     walk-forward fits are expanding, so forecasts before the holdout are unchanged (tested in
@@ -169,8 +178,8 @@ def make_holdout_runner(tickers, inputs_dir=None, **paths):
             vol_build.run(tickers, holdout=FAR_FUTURE, forecasts_path=fpath, iv30_path=ipath,
                           eval_path=d / "forecast_eval.csv",
                           **{k: v for k, v in paths.items() if k in VOL_PATHS})
-        return make_runner(tickers, holdout=FAR_FUTURE, tag="holdout", forecasts_path=fpath,
-                           iv30_path=ipath, **paths)(spec, 0)
+        return make_runner(tickers, holdout=FAR_FUTURE, tag="holdout", start=config.HOLDOUT_START,
+                           forecasts_path=fpath, iv30_path=ipath, **paths)(spec, 0)
 
     return run_fn
 

@@ -78,3 +78,13 @@ def test_trailing_vol_is_inclusive_of_t():
     r = np.log(close / close.shift(1))
     assert realized.trailing_realized_vol(close, 2)[3] == pytest.approx(
         math.sqrt(252 * (r[2] ** 2 + r[3] ** 2) / 2))
+
+
+def test_dividend_adjusted_returns_add_the_dividend_back():
+    close = pd.Series([100.0, 99.0, 99.5], index=pd.bdate_range("2020-01-06", periods=3))
+    div = pd.Series([0.0, 1.0, 0.0], index=close.index)  # ex-date on day 1: the drop is the dividend
+    r = realized.log_returns(close, div)
+    assert r.iloc[1] == pytest.approx(0.0)
+    assert r.iloc[2] == pytest.approx(math.log(99.5 / 99.0))
+    assert realized.close_to_close_var(close, div).iloc[1] == pytest.approx(0.0)
+    assert realized.log_returns(close).iloc[1] == pytest.approx(math.log(0.99))

@@ -1,6 +1,8 @@
 """Phase 1 entry point: fetch, normalize, quality-check and write chains and reports.
 
 Run: uv run python -m vrp.data.build [--tickers XLE SPY] [--start 2016-01-01] [--end 2024-12-31]
+     uv run python -m vrp.data.build --find-suspect-days [--tickers ..]   (read-only, offline)
+     uv run python -m vrp.data.build --refetch-suspect-days [--tickers ..] (deletes + re-fetches those days)
 Open when changing the on-disk outputs (data/processed/chains/<ticker>.parquet,
 quality_report.csv, coverage_missing.csv) or the CLI.
 """
@@ -75,7 +77,15 @@ def main(argv=None) -> None:
     ap.add_argument("--include-holdout", action="store_true",
                     help="include dates >= HOLDOUT_START in quality_report/coverage_missing")
     ap.add_argument("--workers", type=int, default=config.FETCH_WORKERS)
+    ap.add_argument("--find-suspect-days", action="store_true",
+                    help="list cached days whose ~30-day expiry has no strike within 2%% of the "
+                         "implied forward (read-only; no download)")
+    ap.add_argument("--refetch-suspect-days", action="store_true",
+                    help="re-fetch exactly the suspect days (deletes only their cache files)")
     args = ap.parse_args(argv)
+    if args.find_suspect_days or args.refetch_suspect_days:
+        _suspect_days(args)
+        return
 
     from thetadata import ThetaClient
     from vrp.data import fetch_rates, fetch_underlying
@@ -92,6 +102,30 @@ def main(argv=None) -> None:
               f"(see {fetch_options.failures_path(config.RAW_OPTIONS, ticker)})")
         write_reports(build_ticker(ticker, args.start, args.end, cal, rates,
                                     include_holdout=args.include_holdout))
+
+
+def _suspect_days(args) -> None:
+    """Use when running the suspect-day diagnostic (and optional re-fetch) from the CLI."""
+    from vrp.data import suspect
+
+    cal = TradingCalendar.from_cache()
+    rates = None
+    if Path(config.RAW_RATES).exists():
+        from vrp.vol.build import load_rates
+        rates = load_rates(config.RAW_RATES)
+    client = None
+    if args.refetch_suspect_days:
+        from thetadata import ThetaClient
+        client = fetch_options.with_deadline(ThetaClient(dataframe_type="pandas"))
+    for ticker in args.tickers:
+        found = suspect.find_suspect_days(config.RAW_OPTIONS, ticker, args.start, args.end, cal, rates)
+        print(f"{ticker}: {len(found)} suspect days")
+        if len(found):
+            print(found.to_string(index=False))
+        if client is not None and len(found):
+            res = suspect.refetch_suspect_days(client, ticker, list(found["day"]), cal)
+            print(f"{ticker}: re-fetched {len(res)} days, "
+                  f"{sum(r.status == 'failed' for r in res)} failed")
 
 
 if __name__ == "__main__":
