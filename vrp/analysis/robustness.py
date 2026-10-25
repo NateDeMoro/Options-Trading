@@ -91,31 +91,39 @@ class Registry:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.entries, indent=1, sort_keys=True))
 
-    def _trials(self) -> dict:
-        """Use for the latest finite filtered daily Sharpe of each distinct variant; both the
-        deflated Sharpe's N and its trial variance come from this one set. Raises RegistryError
-        with fewer than two (an old-format registry, or a single run: nothing to deflate by)."""
+    def _latest(self) -> dict:
+        """Use for the latest filtered daily Sharpe of each distinct variant tried with current code
+        (value may be NaN or None when the Sharpe was undefined). Old-format entries without the
+        field are excluded; a rerun without it replaces (and drops) the older run."""
         latest = {}
         for e in self.entries:
-            latest.pop(e["id"], None)  # a rerun without the field replaces (and drops) the older run
-            x = e.get("sharpe_filtered_daily")
-            if x is not None and np.isfinite(x):
-                latest[e["id"]] = x
-        if len(latest) < 2:
-            raise RegistryError(
-                f"{len(latest)} registry variants have a filtered daily Sharpe (need at least 2); "
-                "the registry is from old code or the grid was not run - re-run the sweep "
-                "(delete the old registry first)")
+            latest.pop(e["id"], None)
+            if "sharpe_filtered_daily" in e:
+                latest[e["id"]] = e["sharpe_filtered_daily"]
         return latest
 
+    def _trials(self) -> dict:
+        """Use for the variants with a finite filtered daily Sharpe (the trial variance's inputs).
+        Raises RegistryError with fewer than two (an old-format registry, or a single run: nothing
+        to deflate by)."""
+        finite = {k: x for k, x in self._latest().items() if x is not None and np.isfinite(x)}
+        if len(finite) < 2:
+            raise RegistryError(
+                f"{len(finite)} registry variants have a filtered daily Sharpe (need at least 2); "
+                "the registry is from old code or the grid was not run - re-run the sweep "
+                "(delete the old registry first)")
+        return finite
+
     def n_variants(self) -> int:
-        """Use for the number of distinct variants tried (the N in the deflated Sharpe): those with
-        a filtered daily Sharpe, the same set trial_variance uses."""
-        return len(self._trials())
+        """Use for the number of distinct variants tried (the N in the deflated Sharpe): every
+        variant run with current code, including ones whose Sharpe was undefined, so a variant that
+        never traded still counts as a trial. Raises like trial_variance when it cannot be used."""
+        self._trials()
+        return len(self._latest())
 
     def trial_variance(self) -> float:
         """Use for the variance of the filtered strategy's daily Sharpe across distinct variants
-        (latest run each); the same set as n_variants."""
+        (latest run each, finite values only)."""
         return float(np.var(list(self._trials().values()), ddof=1))
 
     def digest(self) -> str:

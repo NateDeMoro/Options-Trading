@@ -73,7 +73,18 @@ def test_registry_counts_distinct_variants_and_reports_trial_variance(tmp_path):
     assert reg.trial_variance() == pytest.approx(np.var([0.02, 0.01], ddof=1))
     reg.record(Spec(threshold=1.5), {"sharpe_active_daily": 1.0})  # an old-format entry is ignored
     assert reg.trial_variance() == pytest.approx(np.var([0.02, 0.01], ddof=1))
-    assert reg.n_variants() == 2  # N counts the same entries the variance uses
+    assert reg.n_variants() == 2  # old-format entries count toward neither N nor the variance
+
+
+def test_registry_counts_variants_with_undefined_sharpe_in_n_but_not_variance(tmp_path):
+    reg = Registry(tmp_path / "r.json")
+    reg.record(Spec(), {"sharpe_filtered_daily": 0.02})
+    reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.01})
+    reg.record(Spec(threshold=3.0), {"sharpe_filtered_daily": float("nan")})  # never traded
+    reg.record(Spec(threshold=4.0), {"sharpe_filtered_daily": None})
+    reloaded = Registry(tmp_path / "r.json")  # NaN survives the JSON round trip
+    assert reloaded.n_variants() == 4
+    assert reloaded.trial_variance() == pytest.approx(np.var([0.02, 0.01], ddof=1))
 
 
 def test_registry_raises_when_fewer_than_two_variants_have_a_filtered_sharpe(tmp_path):
