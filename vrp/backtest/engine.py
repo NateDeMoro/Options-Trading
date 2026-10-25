@@ -25,6 +25,17 @@ from vrp.backtest.selection import leg_usable, select_straddle
 from vrp.vol import implied
 
 
+def check_chain_dates(ticker: str, dates: pd.Series) -> None:
+    """Use to fail loudly when chain `date` is not tz-naive midnight (a format mismatch would
+    otherwise make every day look like it has no snapshot and silently skip the whole run)."""
+    if not pd.api.types.is_datetime64_any_dtype(dates):
+        raise ValueError(f"{ticker}: chain date column must be datetime64, got {dates.dtype}")
+    if getattr(dates.dt, "tz", None) is not None:
+        raise ValueError(f"{ticker}: chain date column must be tz-naive, got {dates.dtype}")
+    if (dates != dates.dt.normalize()).any():
+        raise ValueError(f"{ticker}: chain date column must be midnight-normalized")
+
+
 class LookaheadError(ValueError):
     """Raised when a read would expose data not yet known on the simulated day or the holdout."""
 
@@ -94,6 +105,7 @@ class DatedView:
         self._ohlc = {t: o if allow_holdout else o[o.index < self.holdout] for t, o in ohlc.items()}
         self._chains, self._empty = {}, {}
         for t, c in chains.items():
+            check_chain_dates(t, c["date"])
             if not allow_holdout:
                 c = c[c["date"] < self.holdout]
             self._chains[t] = {pd.Timestamp(d): g for d, g in c.groupby("date")}
@@ -189,6 +201,11 @@ class Engine:
         """Use to run the day loop; returns daily P&L, per-position rows and logged skipped days."""
         p, costs = self.p, self.p.costs
         dates = [pd.Timestamp(d) for d in dates]
+        have = self.view._chains.get(ticker, {})
+        if have and dates and not any(d in have for d in dates):
+            raise ValueError(f"{ticker}: the chain has {len(have)} snapshot days but none match the "
+                             f"{len(dates)} run days ({dates[0].date()} .. {dates[-1].date()}); "
+                             "check the date format and range")
         cash = bench = p.capital  # bench: the capital base held in T-bills (excess baseline)
         prev_equity, prev = p.capital, None
         open_pos, records, rows, skips = [], [], [], []
