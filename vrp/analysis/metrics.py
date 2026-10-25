@@ -60,7 +60,37 @@ def worst_periods(ret: pd.Series) -> dict:
             "worst_month": float(r.resample("ME").sum().min())}
 
 
-def summarize(df: pd.DataFrame, capital: float, ret_col: str = "ret_excess") -> dict:
+def ann_vol(ret: pd.Series) -> float:
+    """Use for the annualized volatility of a daily return series (NaN with fewer than two points)."""
+    r = pd.Series(ret).dropna()
+    return float(r.std(ddof=1) * np.sqrt(ANN)) if len(r) > 1 else float("nan")
+
+
+def vol_matched_tail(ret: pd.Series, target_vol: float) -> dict:
+    """Use to compare tail risk at equal volatility: the series scaled so its annualized volatility
+    equals `target_vol` (e.g. always-sell's), then its drawdown, CVaR and worst day/week/month.
+
+    A part-time strategy looks safer than a full-time one at actual exposure only because it holds
+    fewer positions; at matched volatility the comparison is about the shape of the losses.
+    Keys carry the prefix `vm_`; `vm_scale` is the leverage applied.
+    """
+    r = pd.Series(ret).dropna()
+    vol = ann_vol(r)
+    nan = {"vm_scale": float("nan"), "vm_max_drawdown": float("nan"), "vm_cvar_5": float("nan"),
+           "vm_worst_day": float("nan"), "vm_worst_week": float("nan"), "vm_worst_month": float("nan")}
+    if not (np.isfinite(vol) and vol > 1e-15 and np.isfinite(target_vol)):
+        return nan
+    scale = target_vol / vol
+    x = r * scale
+    dd, _ = max_drawdown(x)
+    w = worst_periods(x)
+    return {"vm_scale": float(scale), "vm_max_drawdown": dd, "vm_cvar_5": cvar(x, 0.05),
+            "vm_worst_day": w["worst_day"], "vm_worst_week": w["worst_week"],
+            "vm_worst_month": w["worst_month"]}
+
+
+def summarize(df: pd.DataFrame, capital: float, ret_col: str = "ret_excess",
+              target_vol: float | None = None) -> dict:
     """Use for the metric row of one strategy/ticker/parameter set.
 
     df: its daily rows (date, ret_col, n_open, hedge_notional, option_notional, margin).
@@ -68,6 +98,9 @@ def summarize(df: pd.DataFrame, capital: float, ret_col: str = "ret_excess") -> 
     peak_margin_share is the maximum margin in use over capital (flagged when above 100%).
     If df has a `capital` column (COMBINED rows: the capital of the tickers present that date) the
     capital-based metrics divide by it per date, matching the returns; rows without one (per-ticker rows in a mixed frame) use the scalar `capital`.
+    Level metrics are "at actual exposure"; `mean_open` (average open positions) says how much
+    exposure that was. With `target_vol` the tail metrics are also reported volatility-matched
+    (vm_* keys, see vol_matched_tail).
     """
     d = df.sort_values("date")
     r = d[ret_col].astype(float)
@@ -90,6 +123,8 @@ def summarize(df: pd.DataFrame, capital: float, ret_col: str = "ret_excess") -> 
         "skew": float(r.skew()) if n > 2 else float("nan"),
         "turnover_annual": float(traded / years) if years else float("nan"),
         "share_days_open": float((d["n_open"] > 0).mean()) if n else float("nan"),
+        "mean_open": float(d["n_open"].mean()) if n else float("nan"),
         "peak_margin_share": peak,
         "margin_over_capital": bool(peak > 1.0),
+        **({} if target_vol is None else vol_matched_tail(r.set_axis(pd.DatetimeIndex(d["date"])), target_vol)),
     }

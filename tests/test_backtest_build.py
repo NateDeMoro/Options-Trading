@@ -67,7 +67,7 @@ def test_missing_calendar_cache_raises(tmp_path):
         build.load_cached_calendar(tmp_path)
 
 
-def test_random_enters_as_often_as_the_filter_really_did(tmp_path):
+def test_shifted_baselines_replay_the_filters_entries_and_are_never_skipped(tmp_path):
     ohlc = _write(tmp_path)
     # a flagged quote on some signal days makes the filter skip them: realized entries < signals
     for t in ("XLE", "XLF", "XLK"):
@@ -78,21 +78,23 @@ def test_random_enters_as_often_as_the_filter_really_did(tmp_path):
         ch.to_parquet(p)
     end = ohlc.index[-1] + pd.Timedelta(days=1)  # the signal frame must not outrun the run
     daily, positions, skips = _run(tmp_path, end,
-                                   strategy_names=("filtered", "random"),
-                                   costs=CostModel.free_mid(), n_random=1)
+                                   strategy_names=("filtered", "random", "random_common"),
+                                   costs=CostModel.free_mid(), n_random=3)
     f = positions[positions["strategy"] == "filtered"].groupby("ticker").size()
     signals = (daily[daily["strategy"] == "filtered"].groupby("ticker")["n_entries"].sum())
     assert (f == signals.loc[f.index]).all()
     skipped = skips[(skips["strategy"] == "filtered") & (skips["reason"] == "leg_flagged")]
     assert len(skipped) > 0
-    r = daily[daily["strategy"] == "random"].groupby("ticker")["n_entries"].sum()
-    random_eligible_skips = skips[(skips["strategy"] == "random") & (skips["reason"] == "leg_flagged")]
-    # random drew exactly the filter's realized count (some of its own draws may skip on top)
-    drawn = r.loc[f.index] + random_eligible_skips.groupby("ticker").size().reindex(f.index).fillna(0)
-    assert (drawn == f).all()
+    assert set(daily["strategy"]) == {"filtered", "random", "random_common"}
+    for name in ("random", "random_common"):
+        r = daily[(daily["strategy"] == name) & (daily["ticker"] != "COMBINED")]
+        per = r.groupby(["params", "ticker"])["n_entries"].sum()
+        assert (per <= f.reindex(per.index.get_level_values("ticker")).to_numpy()).all()  # never above
+        assert per.sum() > 0
+        assert not (skips["strategy"] == name).any()  # draws sit on days always-sell really entered
 
 
-def test_random_realized_entries_equal_the_filters_across_a_corporate_action_block(tmp_path):
+def test_shifted_baselines_never_skip_across_a_corporate_action_block(tmp_path):
     ohlc = _write(tmp_path)
     for t in ("XLE", "XLF", "XLK"):
         p = tmp_path / "und" / f"{t}.parquet"
@@ -108,11 +110,11 @@ def test_random_realized_entries_equal_the_filters_across_a_corporate_action_blo
     f = got[got["strategy"] == "filtered"].set_index("ticker")["n_entries"]
     assert (f > 0).all()
     for _, g in got[got["strategy"] == "random"].groupby("params"):
-        assert g.set_index("ticker")["n_entries"].equals(f)
-    assert not ((skips["strategy"] == "random")).any()  # no random draw is ever skipped
+        assert (g.set_index("ticker")["n_entries"] <= f).all()
+    assert not ((skips["strategy"] == "random")).any()  # no shifted draw is ever skipped
 
 
-def test_random_alone_still_matches_the_filters_realized_entries(tmp_path):
+def test_shifted_baseline_alone_matches_the_run_with_the_filter(tmp_path):
     ohlc = _write(tmp_path)
     end = ohlc.index[-1] + pd.Timedelta(days=1)
     both = _run(tmp_path, end, strategy_names=("filtered", "random"),
@@ -124,44 +126,10 @@ def test_random_alone_still_matches_the_filters_realized_entries(tmp_path):
     assert pick(both).equals(pick(only))
 
 
-def test_combined_divides_by_capital_of_tickers_present_each_date():
-    d = pd.DataFrame({"date": pd.to_datetime(["2020-01-02", "2020-01-02", "2020-01-03", "2020-01-03",
-                                              "2020-01-03"]),
-                      "ticker": ["XLE", "XLF", "XLE", "XLF", "XLK"]})
-    for c in build.SUM_COLS:
-        d[c] = 0.0
-    d["pnl_total"] = d["pnl_excess"] = [1000.0, 1000.0, 1000.0, 1000.0, 1000.0]
-    out = build.combine(d, ["XLE", "XLF", "XLK"], 1_000_000.0).set_index("date")
-    assert out.loc["2020-01-02", "ret_excess"] == pytest.approx(2000 / 2_000_000)  # two tickers
-    assert out.loc["2020-01-03", "ret_excess"] == pytest.approx(3000 / 3_000_000)
-    assert build.combine(d, ["XLE", "SPY"], 1_000_000.0).empty
-
-
-def test_combined_rows_carry_per_date_capital_that_metrics_use():
-    from vrp.analysis import metrics
-    d = pd.DataFrame({"date": pd.to_datetime(["2020-01-02", "2020-01-02", "2020-01-03", "2020-01-03",
-                                              "2020-01-03"]),
-                      "ticker": ["XLE", "XLF", "XLE", "XLF", "XLK"]})
-    for c in build.SUM_COLS:
-        d[c] = 0.0
-    d["pnl_total"] = d["pnl_excess"] = 1000.0
-    d["margin"] = 500_000.0
-    d["hedge_notional"] = 100_000.0
-    out = build.combine(d, ["XLE", "XLF", "XLK"], 1_000_000.0)
-    assert out["capital"].tolist() == [2_000_000.0, 3_000_000.0]
-    s = metrics.summarize(out, metrics.capital_for("COMBINED"))
-    assert s["peak_margin_share"] == pytest.approx(0.5)  # 1m / 2m on the two-ticker day, not 1m / 3m
-    assert s["turnover_annual"] == pytest.approx((200_000 / 2e6 + 300_000 / 3e6) / (2 / 252))
-
-
-def test_start_simulates_only_from_that_day_so_earlier_positions_never_count(tmp_path):
+def test_positions_carry_entry_band_z_and_mid_premium(tmp_path):
     ohlc = _write(tmp_path)
     end = ohlc.index[-1] + pd.Timedelta(days=1)
-    start = ohlc.index[80]
-    full, pos_full, _ = _run(tmp_path, end, strategy_names=("always",), costs=CostModel.free_mid())
-    daily, positions, _ = _run(tmp_path, end, strategy_names=("always",), costs=CostModel.free_mid(),
-                               start=start)
-    assert daily["date"].min() == start and positions["entry_date"].min() >= start
-    assert (pos_full["entry_date"] < start).any()  # the full run does hold earlier positions
-    # P&L of positions opened before the start is absent: only later entries contribute
-    assert daily["pnl_total"].abs().sum() != pytest.approx(full[full["date"] >= start]["pnl_total"].abs().sum())
+    _, positions, _ = _run(tmp_path, end, strategy_names=("always",), costs=CostModel.free_mid())
+    assert positions["entry_band_z"].notna().all() and len(positions) > 0
+    prem = (positions["entry_mid_call"] + positions["entry_mid_put"]) * positions["contracts"] * 100
+    assert np.allclose(positions["entry_premium_mid"], prem)

@@ -92,7 +92,8 @@ def test_bidask_costs_lower_pnl_by_half_spreads_and_commissions():
     ohlc, chain0 = _world(1, 0.2)
     _, chain1 = _world(1, 0.2, half_spread=hs)
     free = _run(ohlc, chain0, CostModel.free_mid())
-    cost = CostModel("bidask", commission_per_contract=0.65, hedge_bps=0.0)
+    cost = CostModel("bidask", commission_per_contract=0.65, hedge_spread_per_share=0.0,
+                     hedge_commission_per_share=0.0, option_fee_per_contract=0.0)
     paid = _run(ohlc, chain1, cost)
     a = free.positions.set_index("entry_date")
     b = paid.positions.set_index("entry_date")

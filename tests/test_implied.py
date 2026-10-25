@@ -53,14 +53,38 @@ def test_spot_recovered_without_dividend():
     assert _spot(day, 0.03) == pytest.approx(101.3, abs=1e-6)
 
 
-def test_spot_recovered_with_dividend_before_expiry():
-    divs = [(20, 0.8)]
+def test_spot_recovered_with_dividend_before_expiry_using_the_last_paid_amount():
+    divs = [(20, 0.7)]  # the chain embeds the 0.7 the last paid dividend predicts ...
     day = bs_chain(DATE, 101.3, 0.2, [30, 45], STRIKES, r=0.03, dividends=divs)
-    series = pd.Series([0.8], index=[pd.Timestamp(DATE) + pd.Timedelta(days=20)])
+    ex = pd.Timestamp(DATE) + pd.Timedelta(days=20)
+    # ... while 0.8 is what will really be paid: estimating from the realized amount would miss
+    series = pd.Series([0.7, 0.8], index=[pd.Timestamp("2020-01-02"), ex])
     assert _spot(day, 0.03, series) == pytest.approx(101.3, abs=1e-6)
-    # a nearer expiry with no dividend is preferred and also recovers the spot
-    day2 = bs_chain(DATE, 101.3, 0.2, [10, 30], STRIKES, r=0.03, dividends=divs)
-    assert _spot(day2, 0.03, series) == pytest.approx(101.3, abs=1e-6)
+    wrong = pd.Series([0.8], index=[ex])  # nothing paid yet: the dividend is ignored, never read ahead
+    assert _spot(day, 0.03, wrong) == pytest.approx(101.3 - 0.7 * math.exp(-0.03 * 20 / 365), abs=1e-4)
+
+
+def test_spot_uses_only_dividends_already_paid_as_of_the_date():
+    divs = [(20, 0.7)]
+    day = bs_chain(DATE, 101.3, 0.2, [30, 45], STRIKES, r=0.03, dividends=divs)
+    ex = pd.Timestamp(DATE) + pd.Timedelta(days=20)
+    a = pd.Series([0.7, 0.8], index=[pd.Timestamp("2020-01-02"), ex])
+    b = pd.Series([0.7, 5.0], index=[pd.Timestamp("2020-01-02"), ex])  # a different future amount
+    assert _spot(day, 0.03, a) == _spot(day, 0.03, b)
+
+
+def test_spot_is_the_median_of_the_three_nearest_expiries_at_least_a_week_out():
+    r, rows = 0.0, []
+    for dte, s in ((3, 105.0), (10, 101.0), (17, 100.0), (24, 100.2), (31, 90.0)):
+        rows.append(bs_chain(DATE, s, 0.2, [dte], STRIKES, r=r))
+    day = pd.concat(rows, ignore_index=True)
+    # the 3-day expiry is skipped (inside 7 days); the 10, 17, 24 day spots 101.0, 100.0, 100.2 -> median
+    assert _spot(day, r) == pytest.approx(100.2, abs=1e-6)
+
+
+def test_spot_falls_back_to_the_nearest_expiry_when_all_are_inside_a_week():
+    day = bs_chain(DATE, 100.7, 0.2, [3, 5], STRIKES, r=0.0)
+    assert _spot(day, 0.0) == pytest.approx(100.7, abs=1e-6)
 
 
 def test_atm_iv_recovers_flat_input():
@@ -144,6 +168,19 @@ def test_trading_days_after_counts_weekdays_and_holidays():
     assert implied.trading_days_after("2020-03-02", "2020-03-06") == 4
     cal = TradingCalendar({pd.Timestamp("2020-03-04").date()}, {})
     assert implied.trading_days_after("2020-03-02", "2020-03-06", cal) == 3
+
+
+def test_unscheduled_closure_counts_only_from_its_announcement_date():
+    from vrp.data.calendar import TradingCalendar
+    closure = pd.Timestamp("2018-12-05").date()
+    cal = TradingCalendar({closure}, {}, unscheduled={closure: pd.Timestamp("2018-12-01").date()})
+    # Mon 11-26 -> Fri 12-07: nine weekdays after the 26th, the closure is one of them
+    assert implied.trading_days_after("2018-11-26", "2018-12-07", cal) == 9  # not yet announced
+    assert implied.trading_days_after("2018-12-03", "2018-12-07", cal) == 3  # announced: 4,6,7
+    assert implied.trading_days_after("2018-12-01", "2018-12-07", cal) == 4  # announced that day: 3,4,6,7
+    assert cal.is_trading_day(closure) is False  # the historical record still has the market shut
+    plain = TradingCalendar({pd.Timestamp("2018-11-22").date()}, {}, unscheduled={closure: closure})
+    assert implied.trading_days_after("2018-11-19", "2018-11-23", plain) == 3  # scheduled holidays count
 
 
 def test_thirty_day_interpolates_in_trading_day_time():

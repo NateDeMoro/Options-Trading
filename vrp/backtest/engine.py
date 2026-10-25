@@ -7,13 +7,19 @@ Per ticker, per day t: accrue interest on cash (previous day's T-bill rate over 
 gap), pay hedge dividends, settle expiries (as-traded close), mark open positions at the 15:45
 mid (when a quote is unusable: Black-Scholes at that day's ATM IV for the expiry, else the last IV), apply the early-assignment rule,
 re-hedge at the 15:45 spot, then open today's straddle if the strategy says sell. On the last run
-day before a corporate action (a split or distribution, from the underlying's `splits` column) every
+day before a corporate action (a split or distribution, from the underlying's `splits` column, or an
+OCC-adjusted distribution from config.OCC_ADJUSTED_ACTIONS) every
 open straddle is instead closed at that day's 15:45 quotes (buy back per the fill model, hedge
 unwound at the 15:45 spot) and no straddle expiring on or after the action date is opened, because
 the old contracts and as-traded prices do not continue across it. Equity is cash
 plus hedge shares at the last spot minus option liability; daily P&L is the change in equity and
 splits into option, hedge, cost and interest components. Excess P&L removes the daily change of a
-benchmark account holding the capital base in T-bills (so an idle account has zero excess). Positions that fail to mark (no snapshot or spot) are carried unchanged.
+benchmark account holding the capital base in T-bills (so an idle account has zero excess). Positions that fail to mark (no snapshot or spot) are carried unchanged. An expiry on a day with no
+trading settles at the close of the last trading day before it. Hedge cost per trade is half a
+share spread plus a per-share commission at that day's price; entry and buy-back also pay the
+per-contract exchange fee. Notional per entry is fixed, or scaled by reference IV / entry IV
+(`EngineParams.sizing`). Each daily row also carries `n_open_legs`, and each position row its
+entry mid premium (the skill test's denominator).
 """
 import math
 from dataclasses import dataclass, field
@@ -157,6 +163,7 @@ class EngineParams:
     min_dte: int = config.MIN_ENTRY_DTE
     max_dte: int = config.MAX_ENTRY_DTE
     block_action_crossing: bool = True  # False only in tests, to exercise the pre-action close alone
+    sizing: str = "fixed"  # "fixed" notional per entry, or "inv_iv": scaled by IV_SIZING_REFERENCE / entry IV
 
 
 @dataclass
@@ -268,14 +275,15 @@ class Engine:
                 # an expiry on a day with no trading (closure) settles today, the last close before it
                 if pos.expiration <= t or (nxt is not None and pos.expiration < nxt):
                     close = day.settlement_close(ticker, min(pos.expiration, t))
-                    book(pos.settle(close, costs.hedge_bps))
+                    book(pos.settle(close, costs.hedge_bps_at(close)))
                     open_pos.remove(pos)
                     records.append(self._record(pos, "settled"))
                     continue
                 if st is None:
                     if close_today:  # no 15:45 quotes: close at the carried marks, no spread
                         book(pos.close({l.right: l.mark for l in pos.open_legs()}, pos.spot,
-                                       costs.hedge_bps, "corporate_action"))
+                                       costs.hedge_bps_at(pos.spot), "corporate_action",
+                                       costs.option_fee_per_contract))
                         open_pos.remove(pos)
                         records.append(self._record(pos, "corporate_action"))
                         n_corp += 1
@@ -289,14 +297,15 @@ class Engine:
                         book(pos.assign_call(st.spot))
                         pos.call_assigned, pos.assigned_date = True, t
                 if close_today:
-                    book(pos.close(self._buyback_fills(pos, st, prices), st.spot, costs.hedge_bps,
-                                   "corporate_action"))
+                    book(pos.close(self._buyback_fills(pos, st, prices), st.spot,
+                                   costs.hedge_bps_at(st.spot), "corporate_action",
+                                   costs.option_fee_per_contract))
                     open_pos.remove(pos)
                     records.append(self._record(pos, "corporate_action"))
                     n_corp += 1
                     continue
                 if i % p.hedge_every == 0:
-                    book(pos.rehedge(deltas, st.spot, costs.hedge_bps))
+                    book(pos.rehedge(deltas, st.spot, costs.hedge_bps_at(st.spot)))
 
             if self.strategy.should_sell(ticker, t):
                 if close_today:  # everything was just closed ahead of the action; no new entry
@@ -321,7 +330,7 @@ class Engine:
                 c = pp.legs["C"].mark if pp.legs["C"].open else None
                 pu = pp.legs["P"].mark if pp.legs["P"].open else None
                 req += margin_mod.straddle_requirement(pp.spot, pp.strike, c, pu, pp.contracts,
-                                                       p.multiplier)
+                                                       p.multiplier, pct=margin_mod.margin_pct(ticker))
             pnl = equity - prev_equity
             rows.append({
                 "date": t, "ticker": ticker, "pnl_total": pnl, "pnl_option": d_opt,
@@ -329,6 +338,7 @@ class Engine:
                 "pnl_excess": pnl - base_interest, "ret_total": pnl / p.capital,
                 "ret_excess": (pnl - base_interest) / p.capital, "cash": cash, "equity": equity,
                 "margin": req, "n_open": len(open_pos), "n_entries": entries,
+                "n_open_legs": sum(len(pp.open_legs()) for pp in open_pos),
                 "hedge_notional": hedge_notional, "option_notional": option_notional,
                 "n_model_marks": model_marks, "n_corp_closed": n_corp,
             })
@@ -361,6 +371,10 @@ class Engine:
         if not all(math.isfinite(v) for v in ivs.values()):
             return "iv_failed"
         contracts = p.capital / p.entries_per_capital / (p.multiplier * st.spot)
+        if p.sizing == "inv_iv":  # constant vol risk per entry: notional proportional to 1 / IV
+            contracts *= config.IV_SIZING_REFERENCE / (sum(ivs.values()) / 2)
+        elif p.sizing != "fixed":
+            raise ValueError(f"unknown sizing {p.sizing!r}")
         pos = Straddle(ticker, t, sel.expiration, sel.strike, contracts, p.multiplier)
         fills = {"C": costs.fill(sel.call["bid"], sel.call["ask"], "sell"),
                  "P": costs.fill(sel.put["bid"], sel.put["ask"], "sell")}
@@ -368,9 +382,10 @@ class Engine:
         commission = 2 * costs.option_commission(contracts)
         entry = pos.enter(fills, mids, ivs, st.spot, commission)
         pos.entry_fills, pos.entry_mids, pos.entry_cost = fills, mids, entry.cost
+        pos.entry_premium_mid = (mids["C"] + mids["P"]) * pos.size
         pos.call_assigned, pos.assigned_date = False, pd.NaT
         deltas = {rt: leg_delta(sel.forward, sel.strike, T, ivs[rt], rt) for rt in ("C", "P")}
-        return pos, entry, pos.rehedge(deltas, st.spot, costs.hedge_bps)
+        return pos, entry, pos.rehedge(deltas, st.spot, costs.hedge_bps_at(st.spot))
 
     @staticmethod
     def _record(pos: Straddle, status: str) -> dict:
@@ -379,7 +394,8 @@ class Engine:
             "strike": pos.strike, "contracts": pos.contracts,
             "entry_fill_call": pos.entry_fills["C"], "entry_fill_put": pos.entry_fills["P"],
             "entry_mid_call": pos.entry_mids["C"], "entry_mid_put": pos.entry_mids["P"],
-            "entry_cost": pos.entry_cost, "pnl_option": pos.totals.pnl_option,
+            "entry_cost": pos.entry_cost, "entry_premium_mid": pos.entry_premium_mid,
+            "pnl_option": pos.totals.pnl_option,
             "pnl_hedge": pos.totals.pnl_hedge, "pnl_cost": pos.totals.cost,
             "pnl_total": pos.totals.pnl_total, "status": status,
             "call_assigned": pos.call_assigned, "assigned_date": pos.assigned_date,

@@ -5,7 +5,7 @@ adds it to `totals`; the engine only sums flows. Marks are at the 15:45 mid and 
 and marks use the same 15:45 spot (vrp.vol.implied.snapshot_spot), so options and hedge are valued
 at one instant. Options settle at intrinsic against the as-traded close, and the hedge is unwound
 at that close (an approximation of physical settlement). Contracts may be fractional. `close` exits early at the 15:45 quotes (used before corporate
-actions).
+actions) and pays the per-contract exchange fee on each bought-back leg.
 """
 import math
 from dataclasses import dataclass, field
@@ -150,16 +150,19 @@ class Straddle:
         leg.mark = 0.0
         return self._book(flow)
 
-    def close(self, fills: dict, spot: float, hedge_bps: float, reason: str) -> Flow:
+    def close(self, fills: dict, spot: float, hedge_bps: float, reason: str,
+              fee_per_contract: float = 0.0) -> Flow:
         """Use to exit early (e.g. before a corporate action): buy back open legs, unwind the hedge.
 
         fills: right -> buy-back price for each open leg (the position was just marked at mid, so
-        the cost is the fill minus that mark); the hedge is sold at the 15:45 `spot` with bps cost.
+        the cost is the fill minus that mark, plus `fee_per_contract` on each bought-back leg); the
+        hedge is sold at the 15:45 `spot` with bps cost.
         """
         cash = cost = 0.0
         for leg in self.open_legs():
-            cash -= fills[leg.right] * self.size
-            cost += (fills[leg.right] - leg.mark) * self.size
+            fee = fee_per_contract * self.contracts
+            cash -= fills[leg.right] * self.size + fee
+            cost += (fills[leg.right] - leg.mark) * self.size + fee
             leg.open, leg.mark = False, 0.0
         h = self.hedge_shares
         hedge_pnl = h * (spot - self.spot)

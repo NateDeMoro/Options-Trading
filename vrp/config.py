@@ -28,6 +28,19 @@ OCC_ADJUSTED_ACTIONS = {
     "XLE": [{"ex_date": dt.date(2019, 12, 30), "strike_adjustment": 1.79, "distribution": 1.791}],
 }
 
+# Unscheduled full-day market closures: closure date -> the date it was announced. The IV30
+# trading-day count treats a closure as a holiday only on snapshot dates on or after its announcement
+# (before that nobody knew the market would be shut). Sources: 2018-12-05 (national day of mourning
+# for President G.H.W. Bush, who died 2018-12-01; NYSE and Nasdaq announced the closure that
+# weekend, 2018-12-01); 2025-01-09 (national day of mourning for President Carter: proclamation
+# "Announcing the Death of James Earl Carter, Jr." signed 2024-12-29, Federal Register 2025-01-03;
+# NYSE and Nasdaq announced the closure on the next business day, 2024-12-30 - the exchange notice
+# date was not checked against the exchange's own page, so re-verify before relying on it).
+UNSCHEDULED_CLOSURES = {
+    dt.date(2018, 12, 5): dt.date(2018, 12, 1),
+    dt.date(2025, 1, 9): dt.date(2024, 12, 30),
+}
+
 SNAPSHOT_TIME = dt.time(15, 45)  # minute boundary; sub-minute times can hang the vendor client
 EARLY_CLOSE_OFFSET_MIN = 15  # snapshot is this many minutes before the scheduled close
 
@@ -59,6 +72,8 @@ RESULTS = DATA / "results"
 # Phase 2: vol model and signal
 TRADING_DAYS = 252  # annualization for realized vol
 DAYS_PER_YEAR = 365  # calendar-day year used for option time to expiry (matches quality.py)
+SPOT_MIN_DTE = 7  # expiries inside this many calendar days carry early-exercise noise: not used for the spot
+SPOT_N_EXPIRIES = 3  # the 15:45 spot is the median over this many nearest eligible expiries
 IV_TARGET_DAYS = 30  # constant-maturity implied vol horizon, calendar days
 HAR_HORIZON = 21  # trading days in the forward realized-vol target
 HAR_MIN_TRAIN_ROWS = 756  # three years of trading days before the first forecast
@@ -79,11 +94,15 @@ MAX_ENTRY_DTE = 45
 CONTRACT_MULTIPLIER = 100
 CAPITAL_PER_TICKER = 1_000_000.0  # fixed capital base per ticker
 ENTRIES_PER_CAPITAL = 21  # ladder depth: each entry's notional is capital / this
-COMMISSION_PER_CONTRACT = 0.65  # per option contract per leg, entry only
-HEDGE_COST_BPS = 1.0  # basis points of traded hedge notional
+COMMISSION_PER_CONTRACT = 0.65  # per option contract per leg, entry only (a buy-back pays fees, not this)
+OPTION_FEE_PER_CONTRACT = 0.10  # exchange + OCC + ORF fees per contract per leg, on entry and any buy-back
+HEDGE_SPREAD_PER_SHARE = 0.01  # share-trade spread in dollars (1 cent); half is paid per share traded
+HEDGE_COMMISSION_PER_SHARE = 0.0035  # per share traded; hedge cost in bps follows from the price
 FILL_FRACTION = 0.5  # share of the half-spread paid in the "fraction" fill mode
 MARGIN_PCT = 0.20  # CBOE naked-equity-option requirement: share of the underlying ...
+MARGIN_PCT_BY_TICKER = {"SPY": 0.15}  # ... 15% for broad-based index ETF options (SPY); sector ETFs use 20%
 MARGIN_MIN_PCT = 0.10  # ... and the floor for out-of-the-money options
+IV_SIZING_REFERENCE = 0.20  # robustness sizing: notional scales by this / entry IV (1.0 at 20% vol)
 COMBINED_TICKERS = ["XLE", "XLF", "XLK"]  # equal-capital primary portfolio (SPY reported alone)
 DAILY_PNL = RESULTS / "daily_pnl.parquet"
 POSITIONS = RESULTS / "positions.parquet"

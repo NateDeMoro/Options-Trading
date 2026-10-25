@@ -1,10 +1,12 @@
-"""Statistical tests: stationary block bootstrap of the Sharpe difference and the deflated Sharpe.
+"""Statistical tests: studentized block bootstrap of Sharpe ratios and the deflated Sharpe.
 
-Open when changing the significance tests behind the primary hypothesis. The bootstrap resamples
-the same dates for both strategies (paired), so the difference keeps their dependence. The
-deflated Sharpe (Bailey and Lopez de Prado) discounts the best of N tried variants and is applied
-to the filtered strategy's own daily excess-return Sharpe; it works on per-period (daily) Sharpe
-ratios, not annualized ones. The bootstrap, not the deflated Sharpe, tests filtered against always.
+Open when changing the significance tests behind the pre-registered hypothesis (answers 1-2 and
+the filtered-minus-always comparison; the skill regression, answer 3, is in skill.py). The
+bootstrap is the studentized stationary block bootstrap of Ledoit and Wolf (2008); the
+difference version resamples the same dates for both strategies (paired). The deflated Sharpe
+(Bailey and Lopez de Prado) discounts the best of N tried signal x threshold variants and is
+applied to the filtered strategy's own daily excess-return Sharpe, with the bootstrap's effective
+sample size in place of the day count; it works on per-period (daily) Sharpe ratios.
 """
 import json
 import math
@@ -16,7 +18,7 @@ from scipy.stats import norm
 
 from vrp import config
 from vrp.analysis import metrics as metrics_mod
-from vrp.analysis import robustness
+from vrp.analysis import robustness, skill
 from vrp.analysis.metrics import sharpe
 
 EULER_GAMMA = 0.5772156649015329
@@ -82,36 +84,97 @@ def stationary_indices(n: int, mean_block: float, rng: np.random.Generator) -> n
     return idx
 
 
+HAC_MAX_LAGS = 25  # cap on the Bartlett lags of the studentizing standard error
+
+
+def _sharpe_se(x: np.ndarray, y: np.ndarray | None = None, lags: int = 0) -> float:
+    """Use for the delta-method standard error of annualized Sharpe(x) - Sharpe(y) (Sharpe(x) alone
+    when y is None), from a Bartlett-weighted HAC covariance of the (mean, mean of squares)
+    moments (Ledoit and Wolf 2008). lags = 0 gives the independent-observations standard error."""
+    cols, grad = [], []
+    for z, sign in ((x, 1.0), (y, -1.0)):
+        if z is None:
+            continue
+        mu, g2 = float(z.mean()), float((z * z).mean())
+        var = g2 - mu * mu
+        if var <= 1e-18:
+            return 0.0
+        cols += [z, z * z]
+        grad += [sign * g2 / var ** 1.5, -sign * mu / (2 * var ** 1.5)]
+    u = np.column_stack(cols)
+    u = u - u.mean(axis=0)
+    n = len(u)
+    sigma = u.T @ u / n
+    for k in range(1, min(lags, n - 1) + 1):
+        g = u[k:].T @ u[:-k] / n
+        sigma = sigma + (1 - k / (lags + 1)) * (g + g.T)
+    g = np.asarray(grad) * math.sqrt(config.TRADING_DAYS)
+    return float(math.sqrt(max(g @ sigma @ g / n, 0.0)))
+
+
+def bootstrap_sharpe(a: pd.Series, b: pd.Series | None = None, n_boot: int = 2000,
+                     block: float | None = None, seed: int = 0, alpha: float = 0.05) -> dict:
+    """Use to test annualized Sharpe(a) - Sharpe(b), or Sharpe(a) against zero when b is None, with a
+    studentized stationary block bootstrap (Ledoit and Wolf 2008): each draw's statistic is
+    centred on the observed one and divided by that draw's own HAC standard error, which keeps the
+    test honest on fat-tailed, autocorrelated returns where the plain percentile bootstrap is
+    over-confident. Both series are resampled on the same dates (paired).
+
+    p_value is one-sided (H1: the statistic is above zero): (1 + the number of studentized draws at
+    or above the observed t) / (1 + draws), never exactly zero. ci_low / ci_high are the two-sided
+    (1 - alpha) studentized interval; ci_low_1s is the one-sided lower (1 - alpha) bound matching
+    the one-sided p-value. `se` is the bootstrap standard deviation of the statistic, `se_hac` the
+    analytic standard error, and `n_eff` the effective sample size, n x (independent-observations
+    SE / bootstrap SE)^2. The block length defaults to the automatic choice on the return
+    series (or the difference).
+    """
+    if b is None:
+        x, y = pd.Series(a).dropna().to_numpy(), None
+        stat = lambda xs, ys: sharpe(pd.Series(xs))
+    else:
+        df = pd.concat([a, b], axis=1, join="inner").dropna()
+        x, y = df.iloc[:, 0].to_numpy(), df.iloc[:, 1].to_numpy()
+        stat = lambda xs, ys: sharpe(pd.Series(xs)) - sharpe(pd.Series(ys))
+    n = len(x)
+    stat_obs = stat(x, y)
+    blk = block or optimal_block_length(x if y is None else x - y)
+    lags = int(min(max(round(blk), 1), HAC_MAX_LAGS, max(n // 10, 1)))
+    se_hat = _sharpe_se(x, y, lags)
+    t_obs = stat_obs / se_hat if se_hat > 1e-15 and np.isfinite(stat_obs) else 0.0
+    rng = np.random.default_rng(seed)
+    d_b, t_b = [], []
+    for _ in range(n_boot):
+        ix = stationary_indices(n, blk, rng)
+        d = stat(x[ix], None if y is None else y[ix])
+        if not np.isfinite(d):
+            continue
+        se = _sharpe_se(x[ix], None if y is None else y[ix], lags)
+        d_b.append(d)
+        t_b.append((d - stat_obs) / se if se > 1e-15 else 0.0)
+    d_b, t_b = np.asarray(d_b), np.asarray(t_b)
+    q_lo, q_hi = np.quantile(t_b, [alpha / 2, 1 - alpha / 2])
+    q_1s = np.quantile(t_b, 1 - alpha)
+    boot_se = float(d_b.std(ddof=1)) if len(d_b) > 1 else float("nan")
+    se_iid = _sharpe_se(x, y, 0)
+    n_eff = float(n * (se_iid / boot_se) ** 2) if boot_se > 1e-15 and se_iid > 0 else float("nan")
+    return {"diff": float(stat_obs), "ci_low": float(stat_obs - q_hi * se_hat),
+            "ci_high": float(stat_obs - q_lo * se_hat), "ci_low_1s": float(stat_obs - q_1s * se_hat),
+            "p_value": float((1 + np.sum(t_b >= t_obs - 1e-12)) / (1 + len(t_b))),
+            "se": boot_se, "se_hac": float(se_hat), "n_eff": n_eff,
+            "block_length": float(blk), "n_obs": int(n), "n_boot": int(len(d_b))}
+
+
 def bootstrap_sharpe_diff(a: pd.Series, b: pd.Series, n_boot: int = 2000, block: float | None = None,
                           seed: int = 0, alpha: float = 0.05) -> dict:
-    """Use to test Sharpe(a) - Sharpe(b) (annualized) with a paired stationary block bootstrap.
+    """Use to test Sharpe(a) - Sharpe(b) with the paired studentized block bootstrap (bootstrap_sharpe)."""
+    return bootstrap_sharpe(a, b, n_boot, block, seed, alpha)
 
-    p_value is one-sided (H1: the difference is above zero): (1 + the number of bootstrap
-    differences, recentred on zero, at or above the observed difference) / (1 + draws), so it is
-    never exactly zero. ci_low / ci_high are the two-sided (1 - alpha) percentile interval;
-    ci_low_1s is the one-sided lower (1 - alpha) bound matching the one-sided p-value (p_value
-    below alpha roughly when ci_low_1s is above zero). The block length defaults to the automatic
-    choice on the return difference.
-    """
-    df = pd.concat([a, b], axis=1, join="inner").dropna()
-    x, y = df.iloc[:, 0].to_numpy(), df.iloc[:, 1].to_numpy()
-    n = len(x)
-    diff = sharpe(pd.Series(x)) - sharpe(pd.Series(y))
-    blk = block or optimal_block_length(x - y)
-    rng = np.random.default_rng(seed)
-    draws = np.empty(n_boot)
-    for i in range(n_boot):
-        ix = stationary_indices(n, blk, rng)
-        draws[i] = sharpe(pd.Series(x[ix])) - sharpe(pd.Series(y[ix]))
-    draws = draws[np.isfinite(draws)]
-    lo, hi = np.quantile(draws, [alpha / 2, 1 - alpha / 2])
-    lo_1s = np.quantile(draws, alpha)
-    centred = draws - draws.mean()
-    p_value = (1 + np.sum(centred >= diff - 1e-12)) / (1 + len(draws))
-    return {"diff": float(diff), "ci_low": float(lo), "ci_high": float(hi),
-            "ci_low_1s": float(lo_1s),
-            "p_value": float(p_value), "block_length": float(blk),
-            "n_obs": int(n), "n_boot": int(len(draws))}
+
+def bootstrap_sharpe_vs_zero(a: pd.Series, n_boot: int = 2000, block: float | None = None,
+                             seed: int = 0, alpha: float = 0.05) -> dict:
+    """Use to test annualized Sharpe(a) > 0 (does the strategy beat T-bills): bootstrap_sharpe with
+    no comparison series. `diff` is the Sharpe itself."""
+    return bootstrap_sharpe(a, None, n_boot, block, seed, alpha)
 
 
 def expected_max_sharpe(n_trials: int, var_trials: float) -> float:
@@ -138,31 +201,41 @@ def deflated_sharpe(sr: float, n_trials: int, var_trials: float, n_obs: int, ske
     return float(norm.cdf(z))
 
 
-def deflated_from_series(returns: pd.Series, n_trials: int, var_trials: float) -> dict:
+def deflated_from_series(returns: pd.Series, n_trials: int, var_trials: float,
+                         n_eff: float | None = None) -> dict:
     """Use to deflate a selected variant's own Sharpe from its daily excess-return series
     (annualized reported).
 
-    Pass the filtered strategy's returns, with n_trials and var_trials from the registry's filtered
-    daily Sharpe ratios. (The filtered-minus-always series is the skipped trades, not the
-    strategy; the paired bootstrap tests the difference against always-sell.)
+    Pass the filtered strategy's returns, with n_trials (signal x threshold variants only) and
+    var_trials from the registry's filtered daily Sharpe ratios. `n_eff` is the effective sample
+    size (from the studentized bootstrap): it replaces the raw day count, which overstates the
+    information in autocorrelated returns. (The filtered-minus-always series is the skipped
+    trades, not the strategy.)
     """
     r = returns.dropna()
     sd = r.std(ddof=1)
     sr = float(r.mean() / sd) if sd > 0 else float("nan")
-    dsr = deflated_sharpe(sr, n_trials, var_trials, len(r), float(r.skew()),
+    n_obs = float(n_eff) if n_eff is not None and np.isfinite(n_eff) else float(len(r))
+    n_obs = min(n_obs, float(len(r)))  # never more information than days
+    dsr = deflated_sharpe(sr, n_trials, var_trials, n_obs, float(r.skew()),
                           float(r.kurt()) + 3.0) if np.isfinite(sr) else float("nan")
     return {"sr_daily": sr, "sr_annual": sr * math.sqrt(config.TRADING_DAYS) if np.isfinite(sr) else sr,
             "n_trials": int(n_trials), "sr0_daily": expected_max_sharpe(n_trials, var_trials),
-            "dsr": dsr}
+            "dsr_n_obs": n_obs, "dsr": dsr}
 
 
 def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: int = 2000,
-                     seed: int = 0) -> dict:
+                     seed: int = 0, positions_fn=None) -> dict:
     """Use once, after choices are frozen, to evaluate the frozen spec on dates >= HOLDOUT_START.
 
     run_fn(spec) must return the daily frame (all strategies, tickers and COMBINED) covering the
-    holdout. Refuses without a freeze record, if the registry changed after freezing, or if a
-    result already exists. Writes the result JSON and returns it.
+    holdout. Refuses without a freeze record, if the registry changed after freezing, if the git
+    commit or the vrp/config.py hash differs from the frozen one, or if a result already exists.
+    Writes the result JSON and returns it. The three pre-registered answers are computed once and
+    reported descriptively (sign and size; the holdout is too short for a pass/fail test):
+    `answer1_always` and `answer2_filtered` (Sharpe of daily excess returns against zero),
+    `skill` (the return-on-premium regression, when `positions_fn(spec)` gives always-sell's
+    positions) and the relabelled filtered-minus-always comparison at the top level.
     """
     freeze_path, result_path = Path(freeze_path), Path(result_path)
     if not freeze_path.exists():
@@ -173,6 +246,7 @@ def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: in
     reg = robustness.Registry(registry_path)
     if reg.digest() != rec["registry_digest"]:
         raise robustness.HoldoutError("variant registry changed after freezing; the holdout is void")
+    robustness.check_provenance(rec)
     spec = robustness.Spec(**rec["spec"])
     daily = run_fn(spec)
     daily = daily[daily["date"] >= pd.Timestamp(config.HOLDOUT_START)]
@@ -183,14 +257,22 @@ def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: in
     boot = bootstrap_sharpe_diff(f, a, n_boot=n_boot, seed=seed)
     cap = metrics_mod.capital_for("COMBINED")
     res = {
-        "spec": rec["spec"], "n_variants": rec["n_variants"],
+        "spec": rec["spec"], "n_variants": rec["n_variants"], "provenance": rec["provenance"],
         "start": str(daily["date"].min().date()), "end": str(daily["date"].max().date()),
+        "descriptive_only": "holdout reported as sign and size with low power, not pass/fail",
         "sharpe_filtered": sharpe(f), "sharpe_always": sharpe(a), **boot,
+        "answer1_always": bootstrap_sharpe_vs_zero(a, n_boot=n_boot, seed=seed),
+        "answer2_filtered": bootstrap_sharpe_vs_zero(f, n_boot=n_boot, seed=seed),
         "filtered": metrics_mod.summarize(daily[(daily["strategy"] == "filtered")
                                                 & (daily["ticker"] == "COMBINED")], cap),
         "always": metrics_mod.summarize(daily[(daily["strategy"] == "always")
                                               & (daily["ticker"] == "COMBINED")], cap),
     }
+    positions = positions_fn(spec) if positions_fn is not None else None
+    if positions is not None:
+        rows, quints = skill.skill_tables(positions, start=config.HOLDOUT_START, n_boot=n_boot, seed=seed)
+        res["skill"] = rows.to_dict("records")
+        res["skill_quintiles"] = quints.to_dict("records")
     result_path.parent.mkdir(parents=True, exist_ok=True)
     daily.to_parquet(result_path.with_suffix(".daily.parquet"))  # first: the result file marks "done"
     result_path.write_text(json.dumps(res, indent=1, sort_keys=True, default=float))

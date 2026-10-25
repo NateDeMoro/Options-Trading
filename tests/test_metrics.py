@@ -108,3 +108,33 @@ def test_summarize_rows_with_nan_capital_fall_back_to_scalar_capital():
                        "margin": [500_000.0, 250_000.0], "capital": np.nan, "n_model_marks": 0})
     s = metrics.summarize(df, capital=1_000_000.0)  # a per-ticker row in a frame with COMBINED rows
     assert s["peak_margin_share"] == pytest.approx(0.5) and np.isfinite(s["turnover_annual"])
+
+
+def test_vol_matched_tail_scales_to_the_target_volatility():
+    rng = np.random.default_rng(0)
+    r = _s(rng.normal(0.0, 0.002, 300))
+    target = metrics.ann_vol(r) * 4.7
+    vm = metrics.vol_matched_tail(r, target)
+    assert vm["vm_scale"] == pytest.approx(4.7)
+    assert vm["vm_cvar_5"] == pytest.approx(4.7 * metrics.cvar(r, 0.05))
+    assert vm["vm_max_drawdown"] == pytest.approx(4.7 * metrics.max_drawdown(r)[0])
+    assert vm["vm_worst_day"] == pytest.approx(4.7 * r.min())
+    assert np.isnan(metrics.vol_matched_tail(_s([0.0] * 10), 0.1)["vm_scale"])  # no volatility to scale
+
+
+def test_part_time_strategy_looks_safer_at_actual_exposure_but_not_at_matched_volatility():
+    rng = np.random.default_rng(1)
+    full = rng.normal(0.0, 0.004, 500)
+    part = np.where(rng.random(500) < 0.2, full, 0.0)  # in the market a fifth of the time
+    idx = pd.bdate_range("2020-01-06", periods=500)
+    mk = lambda x, n: pd.DataFrame({"date": idx, "ret_excess": x, "n_open": n, "hedge_notional": 1.0,
+                                    "option_notional": 1.0, "margin": 1.0})
+    always, filt = mk(full, 21), mk(part, 4)
+    target = metrics.ann_vol(always["ret_excess"])
+    s_f = metrics.summarize(filt, 1e6, target_vol=target)
+    s_a = metrics.summarize(always, 1e6, target_vol=target)
+    assert s_f["mean_open"] == 4 and s_a["mean_open"] == 21
+    assert abs(s_f["cvar_5"]) < abs(s_a["cvar_5"])  # looks safer at actual exposure
+    assert s_a["vm_scale"] == pytest.approx(1.0) and s_f["vm_scale"] > 2.0
+    assert abs(s_f["vm_cvar_5"]) > abs(s_f["cvar_5"])
+    assert "vm_cvar_5" not in metrics.summarize(filt, 1e6)  # only with a target

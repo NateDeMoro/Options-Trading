@@ -13,26 +13,53 @@ No number in this README comes from a backtest.
 
 ## Hypothesis (fixed before any results)
 
-On the equal-capital portfolio of XLE, XLF and XLK, selling a straddle only when the band z-score
-is above 1 has a higher Sharpe ratio than always selling, after bid/ask fills and costs, from the
-a fixed start date to 2024-07-01 (`PRIMARY_SAMPLE_START` in `vrp/config.py`: the first option day
-plus the longest signal warm-up in the registered grid, set before results; every variant in the
-sweep and the primary are scored from it, so adding a variant cannot move the sample). Two tests, each answering one
-question, and then one holdout check (dates from 2024-07-01):
+**This test was redefined before any results existed.** The first version compared the Sharpe
+ratio of the filtered strategy with always-sell's. A third review found that comparison confuses
+filter skill with time in the market: the filter holds about 2.6 positions on average against about
+21 for always-sell, and with no skill at all the filter's Sharpe is roughly 0.5 to 0.7 times
+always-sell's, so the gap mostly tracks the sign of always-sell's Sharpe. It could pass with no
+skill (when always-sell loses money) or fail with real skill, and a change in costs alone flipped
+the conclusion. The test below measures skill at equal exposure instead. No backtest result had
+been produced, so changing it cost nothing; the original comparison is kept, relabelled.
 
-1. **Is the filter better than always-selling?** A one-sided paired stationary block bootstrap of
-   Sharpe(filtered) minus Sharpe(always-sell), p-value with a +1 correction and a one-sided lower
-   confidence bound.
-2. **Does the filter's own Sharpe survive the number of variants tried?** The deflated Sharpe applied
-   to the filtered strategy's daily excess-return Sharpe, with the trial count and the cross-trial
-   Sharpe variance taken from the registry's filtered Sharpe ratios. Read it as "does a short-vol
-   strategy's Sharpe survive multiple testing": every variant sells volatility, so their Sharpe
-   ratios are centred above zero and a value near 1 largely reflects the variance premium, not
-   filter skill. The paired bootstrap (test 1) is the test of the filter against always-sell.
-   The deflated Sharpe errors out rather than defaulting if fewer than two variants have a
-   filtered Sharpe in the registry.
+All three answers use the equal-capital XLE+XLF+XLK portfolio on pre-holdout data from
+`PRIMARY_SAMPLE_START` (`vrp/config.py`: the first option day plus the longest signal warm-up in the
+registered grid, set before results; every variant in the sweep and the primary are scored from it,
+so adding a variant cannot move the sample), with bid/ask fills and base costs. All tests are
+one-sided at 5%.
 
-SPY and each single ticker are secondary results.
+1. **Does always-selling beat T-bills after costs?** Annualized Sharpe of daily excess returns
+   above zero, by a studentized block bootstrap (Ledoit-Wolf 2008).
+2. **Does the filtered strategy (band z-score above 1) beat T-bills after costs?** The same
+   statistic and test. The deflated Sharpe is applied to this Sharpe; its trials are the signal x
+   threshold variants only (fill, cost, hedge-frequency and sizing variants change how a signal is
+   traded, not which signal is chosen), and it uses the bootstrap's effective sample size instead
+   of the day count. Every variant sells volatility, so a value near 1 largely reflects the
+   variance premium, not filter skill.
+3. **Primary: does the signal pick better trades?** Among always-sell's positions entered on or
+   after `PRIMARY_SAMPLE_START` and settled or closed before `HOLDOUT_START`, regress each
+   position's return on premium (position P&L excluding interest, divided by its entry straddle
+   mid premium) on the entry-day band z-score as a continuous variable, pooled across XLE, XLF and
+   XLK with ticker fixed effects (`vrp/analysis/skill.py`). Inference is a block bootstrap over
+   entry dates (blocks of 21 trading days; every position entered on a resampled date moves
+   together, so same-day trades across tickers stay paired). **The hypothesis passes if the
+   one-sided p-value for a positive slope is below 0.05.** Also reported: the slope's bootstrap
+   SE, the effective number of independent observations, quintile sorts of return on premium by
+   band z-score (descriptive), the minimum detectable slope at 80% power, and the same regression
+   for SPY alone (secondary). Because the sample is always-sell's own trades, the filter's reduced
+   time in the market cannot drive the result.
+
+Retained but relabelled: the filtered-minus-always Sharpe comparison (paired studentized
+bootstrap). It is a joint test of skill and exposure, uninformative when always-sell's Sharpe is
+near zero, and is not the pass/fail criterion.
+
+**Holdout** (dates from 2024-07-01): the same three answers computed once on positions entered on
+or after `HOLDOUT_START`, reported descriptively (sign and size, with stated low power: the
+holdout is a single short regime), not pass/fail. SPY and each single ticker are secondary.
+
+Power is low by design of the data (about 8 years, heavily overlapping positions): the report
+states the minimum detectable slope, so an honest null reads as "no detectable skill at this
+sample size", not as proof of none.
 
 - Band z-score: (30-day ATM implied vol minus HAR forecast) divided by the standard deviation of the
   trailing 252 out-of-sample forecast errors (at least 126 required). Defined in `vrp/signal.py`.
@@ -59,9 +86,14 @@ straddle fails the flags is skipped and logged.
 ## Method
 
 1. **Implied vol and spot** (`vrp/vol/implied.py`): Black-Scholes with the implied forward from
-   put-call parity; the 15:45 spot is backed out of the forward, so options and hedge are valued at
-   the same instant. 30-day constant-maturity ATM IV by total-variance interpolation in
+   put-call parity; the 15:45 spot is the median of the spots backed out of the forwards of the
+   three nearest expiries with at least 7 calendar days to expiry (nearer expiries carry noisy
+   early-exercise premium). A forward that crosses an ex-dividend date gets the present value of
+   the dividend added back, estimated as the last regular dividend already paid as of that day
+   (never the amount realized later). Options and hedge are valued at the same instant. 30-day constant-maturity ATM IV by total-variance interpolation in
    trading-day time (holiday-aware calendar), so a weekend does not count as variance-bearing time.
+   An unscheduled closure (2018-12-05, 2025-01-09) counts as a holiday only on snapshot dates on or
+   after its announcement (`UNSCHEDULED_CLOSURES` in `vrp/config.py`).
 2. **Forecast** (`vrp/vol/har.py`, `walkforward.py`): HAR-RV on log close-to-close realized vol,
    21-day horizon, expanding window, monthly refits, a 21-row gap so no training target runs past
    the refit date, at least three years of training. The forecast is made as of the 15:45 decision
@@ -72,31 +104,49 @@ straddle fails the flags is skipped and logged.
    counted as volatility; forecasts are scored with QLIKE on the model's expected variance.
 3. **Backtest** (`vrp/backtest/`): each day, if the strategy says sell, open a straddle on the
    expiry closest to 30 days (within 21 to 45) at the strike nearest the forward. Fixed notional per
-   entry (capital / 21), fractional contracts. Delta-hedge daily at the 15:45 spot. Fills at
-   bid/ask (main), midpoint (optimistic bound) or half-spread; commission per contract and hedge
-   cost in basis points. CBOE-style margin is tracked. Cash earns the T-bill rate. Settlement is at
-   intrinsic value against the as-traded close. Corporate actions (splits and distributions, from
-   yfinance's splits column) are not crossed: no straddle is opened whose expiry is on or after the
+   entry (capital / 21), fractional contracts (a robustness run sizes notional proportional to
+   1 / entry IV). Delta-hedge daily at the 15:45 spot. Fills at bid/ask (main), midpoint
+   (optimistic bound) or half-spread; $0.65 commission per contract per leg on entry plus a $0.10
+   exchange/OCC/ORF fee per contract per leg on entry and on any buy-back; the hedge pays half of
+   a 1-cent spread plus $0.0035 per share traded, converted each day to basis points of traded
+   notional from the price (a $25 ETF pays four times the basis points of a $100 one). CBOE-style
+   margin is tracked: 20% of the underlying for sector ETFs, 15% for SPY (broad-based). Cash earns
+   the T-bill rate. Settlement is at intrinsic value against the as-traded close of the last
+   trading day on or before the listed expiry. Corporate actions (splits and distributions, from
+   yfinance's splits column, plus OCC-adjusted special distributions listed in
+   `OCC_ADJUSTED_ACTIONS`, currently XLE 2019-12-30, whose strikes were cut by $1.79) are not crossed: no straddle is opened whose expiry is on or after the
    next action date, and any straddle still open on the last trading day before an action is closed
    at that day's 15:45 quotes (buy-back per the fill model, hedge unwound at the 15:45 spot) and
    counted in `n_corp_closed` and the `corporate_action` status. Dividends are as traded.
 4. **Strategies**: filtered (signal above threshold), always-sell (every day with a defined signal),
-   random-sell (per ticker, as many entries as the filter actually opened after skipped days, on
-   random eligible days, many seeded draws). The combined portfolio divides each day's P&L by the
-   capital of the tickers present that day.
+   and a no-skill baseline: circular shifts of the filter's own entry pattern (so it keeps the
+   filter's clustering in time and its entry count), per ticker ("random") and with one common
+   shift across tickers ("random_common", which keeps cross-ticker timing), restricted to days
+   always-sell actually entered; many seeded draws. The combined portfolio divides each day's P&L
+   by the capital of the tickers present that day.
 5. **Metrics** (`vrp/analysis/metrics.py`): return on a fixed capital base, annualized return and
    volatility, Sharpe, maximum drawdown and its duration, worst day/week/month, 5% CVaR, skew,
-   turnover, share of days with an open position, peak margin as a share of capital.
-6. **Inference** (`vrp/analysis/inference.py`): the two tests above. Paired stationary block
-   bootstrap of the Sharpe difference, with the Politis-White (2004, Patton-Politis-White 2009
-   corrected) data-driven mean block length; deflated Sharpe of the filtered strategy's own Sharpe
-   given the number and dispersion of the registry's filtered Sharpe ratios; random-sell rank with
-   a +1 corrected share; the holdout evaluated once on the frozen choice.
+   turnover, share of days with an open position, mean open positions, peak margin as a share of
+   capital. Level and tail metrics are labelled "at actual exposure"; volatility-matched versions
+   (`vm_*`: the filtered series scaled to always-sell's realized volatility) sit beside them,
+   because a part-time strategy looks safer only by holding fewer positions.
+6. **Inference** (`vrp/analysis/inference.py`, `skill.py`): the tests above. Studentized
+   stationary block bootstrap (Ledoit-Wolf 2008) with the Politis-White (2004,
+   Patton-Politis-White 2009 corrected) data-driven mean block length, reporting the bootstrap SE
+   and the effective sample size (the plain percentile bootstrap was 13-29% over-confident on
+   fat-tailed P&L); the skill regression with a date-block bootstrap; the deflated Sharpe over
+   signal x threshold trials; the filter's rank among the shifted-pattern baselines (+1
+   corrected); the holdout evaluated once on the frozen choice.
 7. **Robustness** (`vrp/analysis/robustness.py`): grids over signal variant and threshold, fill
-   model, cost level, hedge frequency (daily vs weekly) and ticker, all on one common sample; crisis windows (2018-02,
-   2020-03, 2022 before the holdout; 2024-08 and 2025-04 only after the holdout run). Every variant
-   run is written to a registry; freezing locks the chosen spec and the registry, and the holdout
-   refuses to run if the registry changes afterwards.
+   model, cost level, hedge frequency (daily vs weekly), notional sizing (fixed vs 1 / IV) and
+   ticker, all on one common sample; crisis windows (2018-02, 2020-03, 2022 before the holdout;
+   2024-08 and 2025-04 only after the holdout run), each with mean open positions and the share
+   of open legs priced by the model rather than a quote (in the March 2020 crash most legs on
+   some tickers are model-marked, because strikes moved outside the downloaded +/-15% window, so
+   crisis drawdown and CVaR rest largely on model prices). Every variant run is written to a
+   registry; freezing locks the chosen spec, the registry, the git commit (and whether the tree was
+   dirty), a hash of `vrp/config.py` and the grid, and the holdout refuses to run if the registry,
+   the commit or the config hash changes afterwards.
 
 ## Results
 
@@ -104,12 +154,14 @@ Pending real-data runs. This section will be filled from the generated tables
 (`data/results/tables/`) and figures (`figures/`) once the pre-holdout run and the single holdout
 evaluation have been done. Planned contents:
 
-- Headline: filtered vs always-sell vs random-sell on XLE+XLF+XLK, with the Sharpe difference, its
-  bootstrap interval and the deflated Sharpe.
+- Headline: the three answers (always-sell and filtered against T-bills, and the skill regression
+  with its SE, effective sample size, minimum detectable slope and quintile sort), then the
+  relabelled filtered-minus-always Sharpe comparison and the deflated Sharpe.
 - Secondary: SPY and each single ticker.
 - Holdout: the frozen spec on dates from 2024-07-01.
 - Figures: vol surface (calm and stressed date), forecast vs realized vol, equity curves with the
-  random-sell band, drawdowns, threshold sensitivity heatmap.
+  path-calibrated shifted-pattern band (90% of whole paths inside) and a volatility-matched
+  filtered curve, drawdowns, threshold sensitivity heatmap.
 
 ## Robustness
 
@@ -128,13 +180,16 @@ Pending real-data runs (grid table `robustness_grid.csv`, crisis table `crisis_w
   or after the next action date, so the roughly month before each action is traded less (or not at
   all) in every strategy alike. Anything still open the day before is closed at the 15:45 quotes.
 - **Financing and margin**: the hedge is financed at the plain T-bill rate with no borrow spread
-  for short shares, and the CBOE-style margin requirement is reported but never enforced (no
-  forced liquidation, no margin interest).
+  for short shares, short option proceeds earn the full T-bill rate (a broker would pay less),
+  and the CBOE-style margin requirement is reported but never enforced (no forced liquidation,
+  no margin interest).
 - **Settlement**: options settle at intrinsic value against the as-traded expiry close, an
-  approximation of physical settlement and the resulting share delivery.
-- **Hindsight inputs**: the dividend schedule is read past the holdout when backing out the spot
-  near the cutoff (distribution calendars are published in advance); the spot falls back to the
-  forward plus dividends when no clean expiry exists.
+  approximation of physical settlement; the hedge unwind is charged on the physically delivered
+  shares at the close price, and an assigned call is bought back at intrinsic value with no fee.
+- **Hindsight inputs**: the dividend ex-dates are read past the holdout when backing out the spot
+  near the cutoff (distribution calendars are published in advance), but the amounts are
+  estimated from the last dividend already paid. The spot falls back to the nearest expiry when
+  none is a week out.
 - **Model marks**: a leg with no usable quote is marked at the expiry's ATM IV, which ignores
   skew, and a pre-corporate-action close on an unusable quote fills at the model mark with no
   spread (3 action days), so exit costs there are slightly optimistic and marks carry small noise.
@@ -144,9 +199,11 @@ Pending real-data runs (grid table `robustness_grid.csv`, crisis table `crisis_w
   flagged above 100%.
 - **Data**: quality flags and the coverage report show what was flagged or missing; coverage gaps
   are not filled. Data is licensed and not redistributable.
-- **Number of variants**: the registry counts every variant tried (signal x threshold, fill, cost,
-  hedge frequency); the deflated Sharpe uses that count, but the count is only as honest as the
-  registry. The holdout is a single sample of one regime.
+- **Number of variants**: the registry records every variant tried, and the deflated Sharpe counts
+  the signal x threshold ones; the count is only as honest as the registry (a deletable file,
+  anchored by the pre-registration commit). The holdout is a single sample of one regime.
+- **Statistical power**: the minimum detectable slope is reported with the result; positions
+  overlap heavily, so the effective sample is far smaller than the position count.
 - Research code, not investment advice.
 
 ## Reproduce

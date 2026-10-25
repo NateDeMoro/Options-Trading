@@ -1,13 +1,10 @@
-"""Entry rules: filtered (signal plus threshold), always-sell, and random-sell.
+"""Entry rules: filtered (signal plus threshold), always-sell, and the shifted-pattern baseline.
 
-Open when changing what triggers a new straddle or the random baseline. All three read one signal
-frame (date, ticker, signal) so they share the same eligible days (signal defined); always-sell and
-random-sell are compared with the filter over those days only. Random-sell draws, per ticker and
-without replacement from a seeded generator, as many eligible days as the filter actually entered
-(positions opened after skips, passed as `entries`); without that it falls back to the filter's
-signal count. Draws come only from days the engine would really enter (`enterable`: ticker -> days
-an always-sell run opened a position), so no draw is later skipped and realized random entries
-equal the filter's.
+Open when changing what triggers a new straddle or the no-skill baseline. All read one signal
+frame (date, ticker, signal) so they share the same eligible days (signal defined). The baseline
+(ShiftedSell, strategy names "random" and "random_common") replays the filter's own entry days
+shifted circularly in time, restricted to days always-sell really entered (`enterable`), so it
+has the filter's clustering and tilt in time but no alignment with the signal.
 """
 import zlib
 
@@ -60,31 +57,42 @@ class Filtered(Strategy):
         return pd.Timestamp(date) in self.days.get(ticker, ())
 
 
-class RandomSell(Strategy):
-    """Use for the random baseline: the filter's per-ticker entry count on random eligible days.
+class ShiftedSell(Strategy):
+    """Use for the no-skill baseline: the filter's own entry pattern, circularly shifted in time.
 
-    entries: ticker -> positions the filter really opened (after skipped days); without it the
-    count is the number of days the signal fired, which overstates the filter's exposure.
-    enterable: ticker -> days a position really opens when asked (no snapshot, selection, IV or
-    corporate-action skip); the draw pool is the eligible days in it. Without it, every eligible day.
+    pattern: ticker -> the days the filter really entered. The pattern keeps the filter's
+    clustering in time and its entry count; only its alignment with the market is randomized, so
+    a filter with no skill beats these draws about half the time. Each seed draws one shift.
+    `common=False` shifts every ticker independently, along that ticker's own eligible days;
+    `common=True` applies one shift across tickers, along the union of their eligible days, which
+    keeps cross-ticker timing (the tickers' filter days coincide in crises). `enterable`: ticker ->
+    days a position really opens when asked (no snapshot, selection, IV or corporate-action skip);
+    shifted days outside it are dropped, so no draw is ever skipped and realized entries can fall
+    below the filter's. Without it, shifted days are kept only where the signal is defined.
     """
 
-    def __init__(self, frame: pd.DataFrame, seed: int, entries: dict | None = None,
-                 enterable: dict | None = None):
+    def __init__(self, frame: pd.DataFrame, seed: int, pattern: dict, enterable: dict | None = None,
+                 common: bool = False):
+        elig = {t: np.sort(g.loc[g["eligible"], "date"].to_numpy()) for t, g in frame.groupby("ticker")}
+        union = np.unique(np.concatenate(list(elig.values()))) if elig else np.array([], dtype="datetime64[ns]")
+        common_shift = None
+        if common and len(union) > 1:
+            common_shift = int(np.random.default_rng([seed, 7919]).integers(1, len(union)))
         self.days = {}
-        for t, g in frame.groupby("ticker"):
-            pool = g.loc[g["eligible"], "date"]
-            if enterable is not None:
-                pool = pool[pool.isin(enterable.get(t, ()))]
-            elig = pool.sort_values().to_numpy()
-            if len(elig) == 0:
+        for t, days in elig.items():
+            axis = union if common else days
+            if len(axis) < 2:
                 self.days[t] = set()
                 continue
-            k = int(g["sell"].sum()) if entries is None else int(entries.get(t, 0))
-            k = min(k, len(elig))
-            rng = np.random.default_rng([seed, zlib.crc32(str(t).encode())])  # per ticker: independent of the ticker set
-            idx = rng.choice(len(elig), size=k, replace=False)
-            self.days[t] = set(pd.DatetimeIndex(elig[idx]))
+            shift = common_shift if common else int(np.random.default_rng(
+                [seed, zlib.crc32(str(t).encode())]).integers(1, len(axis)))  # per ticker: independent of the ticker set
+            held = np.sort(np.array([np.datetime64(pd.Timestamp(d)) for d in pattern.get(t, ())],
+                                    dtype="datetime64[ns]"))
+            pos = np.searchsorted(axis, held)
+            pos = pos[(pos < len(axis)) & (axis[np.minimum(pos, len(axis) - 1)] == held)]
+            moved = set(pd.DatetimeIndex(axis[(pos + shift) % len(axis)]))
+            allowed = set(pd.DatetimeIndex(days)) if enterable is None else set(enterable.get(t, ()))
+            self.days[t] = moved & allowed
 
     def should_sell(self, ticker, date) -> bool:
         return pd.Timestamp(date) in self.days.get(ticker, ())

@@ -85,7 +85,8 @@ def test_post_holdout_dividend_is_used_for_late_chain_but_no_post_holdout_prices
     und.mkdir()
     ex = OHLC.index[1304]  # ex-dividend after the holdout, before the 21-day expiry
     ohlc = OHLC.assign(dividends=0.0, splits=0.0, close_traded=OHLC["close"])
-    ohlc.loc[ex, "dividends"] = 0.5
+    ohlc.loc[OHLC.index[1250], "dividends"] = 0.5  # the last dividend already paid: the estimate
+    ohlc.loc[ex, "dividends"] = 0.7  # what is really paid later; it must not be read ahead
     ohlc.to_parquet(und / "SPY.parquet")
     pd.DataFrame({"dtb3": 1.0, "rate": 0.01}, index=OHLC.index).to_parquet(tmp_path / "rates.parquet")
     d = OHLC.index[1297]
@@ -98,7 +99,7 @@ def test_post_holdout_dividend_is_used_for_late_chain_but_no_post_holdout_prices
               rates_path=tmp_path / "rates.parquet", forecasts_path=tmp_path / "fc.parquet",
               iv30_path=tmp_path / "iv.parquet", eval_path=tmp_path / "eval.csv")
     iv, fc = pd.read_parquet(tmp_path / "iv.parquet"), pd.read_parquet(tmp_path / "fc.parquet")
-    assert iv["spot"].iloc[0] == pytest.approx(spot, abs=1e-6)  # fails by ~0.5 without the dividend
+    assert iv["spot"].iloc[0] == pytest.approx(spot, abs=1e-6)  # fails by ~0.5 without the add-back
     assert fc["date"].max() < holdout and iv["date"].max() < holdout
 
 
