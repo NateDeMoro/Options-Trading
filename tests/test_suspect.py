@@ -1,0 +1,74 @@
+import datetime as dt
+
+import pandas as pd
+import pytest
+
+from tests.fixtures.frames import raw_quote_row, raw_quotes
+from vrp.data import calendar, fetch_options, suspect
+
+CAL = calendar.TradingCalendar(set(), {})
+DAY = dt.date(2020, 1, 6)
+EXPIRY = "2020-02-07"  # 32 days out
+
+
+def _day_frame(strikes, forward=50.0):
+    rows = []
+    for k in strikes:
+        put = 1.0 + max(k - forward, 0.0)
+        call = put + forward - k
+        for right, mid in (("CALL", call), ("PUT", put)):
+            rows.append(raw_quote_row(expiration=EXPIRY, strike=k, right=right, bid=max(mid - 0.05, 0.01),
+                                      ask=mid + 0.05, timestamp="2020-01-06 15:44:30-05:00"))
+    return raw_quotes(rows)
+
+
+def _write(tmp_path, strikes, day=DAY):
+    p = fetch_options.cache_path(tmp_path, "XLE", day)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _day_frame(strikes).to_parquet(p)
+    return p
+
+
+def test_flags_a_day_whose_atm_strikes_were_trimmed(tmp_path):
+    _write(tmp_path, [40.0, 42.0, 44.0, 46.0, 56.0, 58.0, 60.0])  # nothing within 2% of 50
+    out = suspect.find_suspect_days(tmp_path, "XLE", DAY, DAY, CAL)
+    assert len(out) == 1 and out.iloc[0]["reason"] == "no_strike_near_forward"
+    assert out.iloc[0]["forward"] == pytest.approx(50.0, abs=0.5) and out.iloc[0]["rel_gap"] > 0.02
+
+
+def test_does_not_flag_a_day_with_strikes_at_the_money(tmp_path):
+    _write(tmp_path, [46.0, 48.0, 50.0, 52.0, 54.0])
+    assert suspect.find_suspect_days(tmp_path, "XLE", DAY, DAY, CAL).empty
+
+
+def test_find_is_read_only(tmp_path):
+    p = _write(tmp_path, [40.0, 42.0, 44.0, 46.0, 56.0, 58.0, 60.0])
+    before = p.read_bytes()
+    suspect.find_suspect_days(tmp_path, "XLE", DAY, DAY, CAL)
+    assert p.read_bytes() == before and [x.name for x in p.parent.iterdir()] == [p.name]
+
+
+def test_refetch_deletes_and_refetches_only_the_listed_days(tmp_path):
+    from unittest.mock import MagicMock
+    bad = _write(tmp_path, [40.0, 44.0, 56.0, 60.0])
+    other_day = dt.date(2020, 1, 7)
+    other = _write(tmp_path, [46.0, 50.0, 54.0], day=other_day)
+    other_bytes = other.read_bytes()
+    client = MagicMock()
+    client.option_at_time_quote.return_value = _day_frame([48.0, 50.0, 52.0])
+    client.option_history_eod.return_value = pd.DataFrame(
+        [(EXPIRY, 50.0, "CALL", 10)], columns=["expiration", "strike", "right", "volume"])
+    res = suspect.refetch_suspect_days(client, "XLE", [DAY], CAL, tmp_path)
+    assert [r.status for r in res] == ["fetched"] and client.option_at_time_quote.call_count == 1
+    assert set(pd.read_parquet(bad).strike) == {48.0, 50.0, 52.0}  # replaced
+    assert other.read_bytes() == other_bytes  # untouched
+    assert suspect.find_suspect_days(tmp_path, "XLE", DAY, DAY, CAL).empty
+
+
+def test_cli_flag_runs_the_read_only_diagnostic_without_the_download(monkeypatch):
+    from vrp.data import build
+    seen = {}
+    monkeypatch.setattr(build, "_suspect_days", lambda a: seen.update(find=a.find_suspect_days,
+                                                                      refetch=a.refetch_suspect_days))
+    build.main(["--find-suspect-days", "--tickers", "XLE"])
+    assert seen == {"find": True, "refetch": False}

@@ -52,3 +52,12 @@ def test_random_matches_entry_rate_and_is_reproducible():
     assert picks == [d for d in DAYS if b.should_sell("XLE", d)]
     c = strategies.RandomSell(f, seed=4)
     assert picks != [d for d in DAYS if c.should_sell("XLE", d)]
+
+
+def test_random_matches_given_realized_entries_not_the_signal_count():
+    f = strategies.signal_frame(_signals(), 0.5)
+    assert f["sell"].sum() > 20
+    a = strategies.RandomSell(f, seed=3, entries={"XLE": 17})
+    assert sum(a.should_sell("XLE", d) for d in DAYS) == 17
+    b = strategies.RandomSell(f, seed=3, entries={})
+    assert sum(b.should_sell("XLE", d) for d in DAYS) == 0

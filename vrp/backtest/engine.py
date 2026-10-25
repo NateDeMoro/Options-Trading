@@ -5,8 +5,12 @@ the daily output columns.
 
 Per ticker, per day t: accrue interest on cash (previous day's T-bill rate over the calendar-day
 gap), pay hedge dividends, settle expiries (as-traded close), mark open positions at the 15:45
-mid (model price at the last IV when a quote is unusable), apply the early-assignment rule,
-re-hedge at the 15:45 spot, then open today's straddle if the strategy says sell. Equity is cash
+mid (when a quote is unusable: Black-Scholes at that day's ATM IV for the expiry, else the last IV), apply the early-assignment rule,
+re-hedge at the 15:45 spot, then open today's straddle if the strategy says sell. On the last run
+day before a corporate action (a split or distribution, from the underlying's `splits` column) every
+open straddle is instead closed at that day's 15:45 quotes (buy back per the fill model, hedge
+unwound at the 15:45 spot) and no straddle expiring on or after the action date is opened, because
+the old contracts and as-traded prices do not continue across it. Equity is cash
 plus hedge shares at the last spot minus option liability; daily P&L is the change in equity and
 splits into option, hedge, cost and interest components. Excess P&L removes the daily change of a
 benchmark account holding the capital base in T-bills (so an idle account has zero excess). Positions that fail to mark (no snapshot or spot) are carried unchanged.
@@ -22,6 +26,7 @@ from vrp.backtest import margin as margin_mod
 from vrp.backtest.costs import CostModel
 from vrp.backtest.position import Straddle, leg_delta
 from vrp.backtest.selection import leg_usable, select_straddle
+from vrp.data.fetch_underlying import corporate_action_dates
 from vrp.vol import implied
 
 
@@ -78,6 +83,11 @@ class DayView:
             raise LookaheadError(f"settlement at {d.date()} requested on {self.date.date()}")
         return float(self._v._ohlc[ticker].loc[d, "close_traded"])
 
+    def next_action(self, ticker: str):
+        """Use for the first corporate-action date after today (a Timestamp), or None."""
+        later = [a for a in self._v._actions[ticker] if a > self.date]
+        return later[0] if later else None
+
     def dividends(self, ticker: str) -> pd.Series:
         """Use for the ex-dividend schedule (published in advance; may extend past the holdout)."""
         return self._v._div[ticker]
@@ -95,8 +105,10 @@ class DatedView:
                  holdout=config.HOLDOUT_START, allow_holdout: bool = False):
         self.holdout = pd.Timestamp(holdout)
         self.allow_holdout = allow_holdout
-        self._div = {}
+        self._div, self._actions = {}, {}
         for t, o in ohlc.items():
+            # action dates are calendar facts like the dividend schedule: kept past the holdout cut
+            self._actions[t] = (list(corporate_action_dates(o)) if "splits" in o else [])
             if dividends and t in dividends:
                 s = dividends[t]
             else:
@@ -134,6 +146,7 @@ class EngineParams:
     target_dte: int = config.TARGET_DTE
     min_dte: int = config.MIN_ENTRY_DTE
     max_dte: int = config.MAX_ENTRY_DTE
+    block_action_crossing: bool = True  # False only in tests, to exercise the pre-action close alone
 
 
 @dataclass
@@ -149,6 +162,7 @@ class _DayState:
     spot: float
     fwd: dict
     quotes: dict
+    atm: dict  # expiration -> that day's at-the-money IV (finite only)
 
 
 def _day_state(chain: pd.DataFrame, t: pd.Timestamp, r: float, divs: pd.Series):
@@ -166,7 +180,8 @@ def _day_state(chain: pd.DataFrame, t: pd.Timestamp, r: float, divs: pd.Series):
     for (e, k, rt, b, a, m), fl in zip(chain[cols].itertuples(index=False, name=None), flags):
         quotes.setdefault((pd.Timestamp(e), float(k), rt), (b, a, m, leg_usable(
             {"bid": b, "ask": a, "flag_any": fl})))  # first duplicate wins, as in selection
-    return _DayState(term, float(spot), fwd, quotes)
+    atm = {pd.Timestamp(e): v for e, v in zip(term["expiration"], term["atm_iv"]) if math.isfinite(v)}
+    return _DayState(term, float(spot), fwd, quotes, atm)
 
 
 class Engine:
@@ -188,8 +203,8 @@ class Engine:
                 iv = implied.implied_vol(price, F, pos.strike, T, r, leg.right)
                 if not math.isfinite(iv):
                     iv = leg.iv
-            else:
-                iv = leg.iv
+            else:  # no usable quote: model price at today's ATM IV for the expiry, else the last IV
+                iv = st.atm.get(pos.expiration, leg.iv)
                 price = implied.bs_price(F, pos.strike, T, iv, r, leg.right)
                 model += 1
             prices[leg.right], ivs[leg.right] = price, iv
@@ -225,7 +240,9 @@ class Engine:
             nxt = dates[i + 1] if i + 1 < len(dates) else None
             ex_today = [] if prev is None else list(divs[(divs.index > prev) & (divs.index <= t)])
             d_opt = d_hedge = d_cost = hedge_notional = option_notional = 0.0
-            model_marks = entries = 0
+            model_marks = entries = n_corp = 0
+            act = day.next_action(ticker)  # first corporate action after today
+            close_today = act is not None and nxt is not None and act <= nxt
 
             def book(flow):
                 nonlocal cash, d_opt, d_hedge, d_cost, hedge_notional
@@ -244,6 +261,12 @@ class Engine:
                     records.append(self._record(pos, "settled"))
                     continue
                 if st is None:
+                    if close_today:  # no 15:45 quotes: close at the carried marks, no spread
+                        book(pos.close({l.right: l.mark for l in pos.open_legs()}, pos.spot,
+                                       costs.hedge_bps, "corporate_action"))
+                        open_pos.remove(pos)
+                        records.append(self._record(pos, "corporate_action"))
+                        n_corp += 1
                     continue  # no snapshot or spot: carry marks and hedge unchanged
                 prices, ivs, deltas, model = self._mark(pos, st, t, r)
                 model_marks += model
@@ -253,14 +276,23 @@ class Engine:
                     if Straddle.call_assigned(st.spot, pos.strike, prices["C"], float(d_ex.sum())):
                         book(pos.assign_call(st.spot))
                         pos.call_assigned, pos.assigned_date = True, t
+                if close_today:
+                    book(pos.close(self._buyback_fills(pos, st, prices), st.spot, costs.hedge_bps,
+                                   "corporate_action"))
+                    open_pos.remove(pos)
+                    records.append(self._record(pos, "corporate_action"))
+                    n_corp += 1
+                    continue
                 if i % p.hedge_every == 0:
                     book(pos.rehedge(deltas, st.spot, costs.hedge_bps))
 
             if self.strategy.should_sell(ticker, t):
-                if st is None:
+                if close_today:  # everything was just closed ahead of the action; no new entry
+                    skips.append({"date": t, "ticker": ticker, "reason": "corporate_action"})
+                elif st is None:
                     skips.append({"date": t, "ticker": ticker, "reason": "no_snapshot"})
                 else:
-                    opened = self._open(ticker, t, day.snapshot(ticker), st, r)
+                    opened = self._open(ticker, t, day.snapshot(ticker), st, r, act)
                     if isinstance(opened, str):
                         skips.append({"date": t, "ticker": ticker, "reason": opened})
                     else:
@@ -286,7 +318,7 @@ class Engine:
                 "ret_excess": (pnl - base_interest) / p.capital, "cash": cash, "equity": equity,
                 "margin": req, "n_open": len(open_pos), "n_entries": entries,
                 "hedge_notional": hedge_notional, "option_notional": option_notional,
-                "n_model_marks": model_marks,
+                "n_model_marks": model_marks, "n_corp_closed": n_corp,
             })
             prev_equity, prev = equity, t
         records += [self._record(pp, "open") for pp in open_pos]
@@ -294,11 +326,22 @@ class Engine:
                       pd.DataFrame(skips, columns=["date", "ticker", "reason"]))
 
     # -- entry --------------------------------------------------------------------------------
-    def _open(self, ticker, t, chain, st: _DayState, r: float):
+    def _buyback_fills(self, pos: Straddle, st: _DayState, prices: dict) -> dict:
+        """Use for early-close fills: the fill model's buy side on a usable quote, else the model mark."""
+        fills = {}
+        for leg in pos.open_legs():
+            q = st.quotes.get((pos.expiration, pos.strike, leg.right))
+            fills[leg.right] = (self.p.costs.fill(q[0], q[1], "buy") if q is not None and q[3]
+                                else prices[leg.right])
+        return fills
+
+    def _open(self, ticker, t, chain, st: _DayState, r: float, action=None):
         p, costs = self.p, self.p.costs
         sel, reason = select_straddle(chain, st.term, p.target_dte, p.min_dte, p.max_dte)
         if sel is None:
             return reason
+        if action is not None and self.p.block_action_crossing and sel.expiration >= action:
+            return "corporate_action"  # the contract would cross the next split/distribution
         T = sel.dte / config.DAYS_PER_YEAR
         ivs = {rt: implied.implied_vol(q["mid"], sel.forward, sel.strike, T, r, rt)
                for rt, q in (("C", sel.call), ("P", sel.put))}

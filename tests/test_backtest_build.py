@@ -65,3 +65,53 @@ def test_filtered_enters_only_on_high_signal_days(tmp_path):
 def test_missing_calendar_cache_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         build.load_cached_calendar(tmp_path)
+
+
+def test_random_enters_as_often_as_the_filter_really_did(tmp_path):
+    ohlc = _write(tmp_path)
+    # a flagged quote on some signal days makes the filter skip them: realized entries < signals
+    for t in ("XLE", "XLF", "XLK"):
+        p = tmp_path / "chains" / f"{t}.parquet"
+        ch = pd.read_parquet(p)
+        bad = set(ohlc.index[1::4])
+        ch.loc[ch["date"].isin(bad) & (ch["strike"] == 100.0), "flag_any"] = True
+        ch.to_parquet(p)
+    end = ohlc.index[-1] + pd.Timedelta(days=1)  # the signal frame must not outrun the run
+    daily, positions, skips = _run(tmp_path, end,
+                                   strategy_names=("filtered", "random"),
+                                   costs=CostModel.free_mid(), n_random=1)
+    f = positions[positions["strategy"] == "filtered"].groupby("ticker").size()
+    signals = (daily[daily["strategy"] == "filtered"].groupby("ticker")["n_entries"].sum())
+    assert (f == signals.loc[f.index]).all()
+    skipped = skips[(skips["strategy"] == "filtered") & (skips["reason"] == "leg_flagged")]
+    assert len(skipped) > 0
+    r = daily[daily["strategy"] == "random"].groupby("ticker")["n_entries"].sum()
+    random_eligible_skips = skips[(skips["strategy"] == "random") & (skips["reason"] == "leg_flagged")]
+    # random drew exactly the filter's realized count (some of its own draws may skip on top)
+    drawn = r.loc[f.index] + random_eligible_skips.groupby("ticker").size().reindex(f.index).fillna(0)
+    assert (drawn == f).all()
+
+
+def test_random_alone_still_matches_the_filters_realized_entries(tmp_path):
+    ohlc = _write(tmp_path)
+    end = ohlc.index[-1] + pd.Timedelta(days=1)
+    both = _run(tmp_path, end, strategy_names=("filtered", "random"),
+                costs=CostModel.free_mid(), n_random=1)[0]
+    only = _run(tmp_path, end, strategy_names=("random",),
+                costs=CostModel.free_mid(), n_random=1)[0]
+    pick = lambda d: d[(d["strategy"] == "random") & (d["ticker"] != "COMBINED")].groupby("ticker")[
+        "n_entries"].sum()
+    assert pick(both).equals(pick(only))
+
+
+def test_combined_divides_by_capital_of_tickers_present_each_date():
+    d = pd.DataFrame({"date": pd.to_datetime(["2020-01-02", "2020-01-02", "2020-01-03", "2020-01-03",
+                                              "2020-01-03"]),
+                      "ticker": ["XLE", "XLF", "XLE", "XLF", "XLK"]})
+    for c in build.SUM_COLS:
+        d[c] = 0.0
+    d["pnl_total"] = d["pnl_excess"] = [1000.0, 1000.0, 1000.0, 1000.0, 1000.0]
+    out = build.combine(d, ["XLE", "XLF", "XLK"], 1_000_000.0).set_index("date")
+    assert out.loc["2020-01-02", "ret_excess"] == pytest.approx(2000 / 2_000_000)  # two tickers
+    assert out.loc["2020-01-03", "ret_excess"] == pytest.approx(3000 / 3_000_000)
+    assert build.combine(d, ["XLE", "SPY"], 1_000_000.0).empty

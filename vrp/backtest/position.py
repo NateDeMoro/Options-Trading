@@ -4,7 +4,8 @@ Open when changing position accounting. Every action returns a Flow (cash and P&
 adds it to `totals`; the engine only sums flows. Marks are at the 15:45 mid and the hedge trades
 and marks use the same 15:45 spot (vrp.vol.implied.snapshot_spot), so options and hedge are valued
 at one instant. Options settle at intrinsic against the as-traded close, and the hedge is unwound
-at that close (an approximation of physical settlement). Contracts may be fractional.
+at that close (an approximation of physical settlement). Contracts may be fractional. `close` exits early at the 15:45 quotes (used before corporate
+actions).
 """
 import math
 from dataclasses import dataclass, field
@@ -148,6 +149,26 @@ class Straddle:
         leg.open = False
         leg.mark = 0.0
         return self._book(flow)
+
+    def close(self, fills: dict, spot: float, hedge_bps: float, reason: str) -> Flow:
+        """Use to exit early (e.g. before a corporate action): buy back open legs, unwind the hedge.
+
+        fills: right -> buy-back price for each open leg (the position was just marked at mid, so
+        the cost is the fill minus that mark); the hedge is sold at the 15:45 `spot` with bps cost.
+        """
+        cash = cost = 0.0
+        for leg in self.open_legs():
+            cash -= fills[leg.right] * self.size
+            cost += (fills[leg.right] - leg.mark) * self.size
+            leg.open, leg.mark = False, 0.0
+        h = self.hedge_shares
+        hedge_pnl = h * (spot - self.spot)
+        notional = abs(h) * spot
+        hedge_cost = hedge_bps / 1e4 * notional
+        cash += h * spot - hedge_cost
+        self.hedge_shares, self.spot, self.closed, self.close_reason = 0.0, spot, True, reason
+        return self._book(Flow(cash=cash, pnl_hedge=hedge_pnl, cost=cost + hedge_cost,
+                               hedge_notional=notional))
 
     def settle(self, close: float, hedge_bps: float) -> Flow:
         """Use at expiry: legs pay intrinsic against the as-traded close; the hedge unwinds at it."""

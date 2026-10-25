@@ -10,14 +10,19 @@ import pandas as pd
 from vrp import config
 
 
-def log_returns(close: pd.Series) -> pd.Series:
-    """Use when you need close-to-close log returns (first row is NaN)."""
-    return np.log(close / close.shift(1))
+def log_returns(close: pd.Series, dividends: pd.Series | None = None) -> pd.Series:
+    """Use when you need close-to-close log returns (first row is NaN).
+
+    With `dividends` (same price scale as `close`, indexed alike) the return is dividend-adjusted,
+    log((close + dividend) / previous close), so an ex-dividend drop is not counted as volatility.
+    """
+    num = close if dividends is None else close + dividends.reindex(close.index).fillna(0.0)
+    return np.log(num / close.shift(1))
 
 
-def close_to_close_var(close: pd.Series) -> pd.Series:
+def close_to_close_var(close: pd.Series, dividends: pd.Series | None = None) -> pd.Series:
     """Use when you need the daily close-to-close variance proxy (squared log return)."""
-    return log_returns(close) ** 2
+    return log_returns(close, dividends) ** 2
 
 
 def parkinson_var(high: pd.Series, low: pd.Series) -> pd.Series:
@@ -49,14 +54,16 @@ def annualize(daily_var: pd.Series, periods: int = config.TRADING_DAYS) -> pd.Se
     return np.sqrt(daily_var * periods)
 
 
-def forward_realized_vol(close: pd.Series, h: int = config.HAR_HORIZON) -> pd.Series:
+def forward_realized_vol(close: pd.Series, h: int = config.HAR_HORIZON,
+                         dividends: pd.Series | None = None) -> pd.Series:
     """Use when you need the realized vol of the h returns AFTER row t (rows t+1..t+h).
 
     Row t holds close-to-close vol over exactly the next h trading days; NaN near the end.
     """
-    return annualize(close_to_close_var(close).rolling(h).mean().shift(-h))
+    return annualize(close_to_close_var(close, dividends).rolling(h).mean().shift(-h))
 
 
-def trailing_realized_vol(close: pd.Series, window: int = config.HAR_HORIZON) -> pd.Series:
+def trailing_realized_vol(close: pd.Series, window: int = config.HAR_HORIZON,
+                          dividends: pd.Series | None = None) -> pd.Series:
     """Use when you need realized vol of the `window` returns ending at row t (inclusive)."""
-    return annualize(close_to_close_var(close).rolling(window).mean())
+    return annualize(close_to_close_var(close, dividends).rolling(window).mean())

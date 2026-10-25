@@ -18,20 +18,18 @@ from vrp.backtest import strategies
 from vrp.backtest.costs import CostModel
 from vrp.backtest.engine import DatedView, Engine, EngineParams
 from vrp.data.calendar import TradingCalendar
+from vrp.data.fetch_underlying import read_cached
 from vrp.signal import compute_signals
 from vrp.vol.build import load_rates
 
 SUM_COLS = ["pnl_total", "pnl_option", "pnl_hedge", "pnl_cost", "pnl_interest", "pnl_excess", "cash",
             "equity", "margin", "n_open", "n_entries", "hedge_notional", "option_notional",
-            "n_model_marks"]
+            "n_model_marks", "n_corp_closed"]
 
 
 def load_cached_calendar(cache_dir=config.RAW_CALENDAR) -> TradingCalendar:
     """Use for the holiday-aware calendar from the phase 1 cache; raises if nothing is cached."""
-    files = sorted(Path(cache_dir).glob("*.parquet"))
-    if not files:
-        raise FileNotFoundError(f"no cached calendar in {cache_dir}; run phase 1 (vrp.data.build)")
-    return TradingCalendar.from_frames([pd.read_parquet(f) for f in files])
+    return TradingCalendar.from_cache(cache_dir)
 
 
 def signal_inputs(forecasts: pd.DataFrame, iv30: pd.DataFrame, calendar: TradingCalendar,
@@ -51,12 +49,16 @@ def params_id(costs: CostModel, hedge_every: int, extra: str = "") -> str:
 
 
 def combine(daily: pd.DataFrame, tickers, capital: float) -> pd.DataFrame:
-    """Use to sum per-ticker daily rows into the equal-capital portfolio (all tickers required)."""
+    """Use to sum per-ticker daily rows into the equal-capital portfolio (all tickers required).
+
+    Each date's returns divide by the capital of the tickers that have a row that date, so
+    a ticker whose history starts later does not dilute the earlier combined returns.
+    """
     d = daily[daily["ticker"].isin(tickers)]
     if d["ticker"].nunique() < len(tickers):
         return d.iloc[0:0]
     g = d.groupby("date")[SUM_COLS].sum().reset_index()
-    cap = capital * len(tickers)
+    cap = capital * d.groupby("date")["ticker"].nunique().reindex(g["date"]).to_numpy()
     g["ret_total"], g["ret_excess"] = g["pnl_total"] / cap, g["pnl_excess"] / cap
     g["ticker"] = "COMBINED"
     return g
@@ -78,27 +80,41 @@ def run(tickers=config.TICKERS, strategy_names=("always", "filtered"), costs: Co
     for t in tickers:
         chains[t] = pd.read_parquet(Path(chains_dir) / f"{t}.parquet",
                                     filters=[("date", "<", pd.Timestamp(holdout))])
-        o = pd.read_parquet(Path(underlying_dir) / f"{t}.parquet")
-        o.index = pd.to_datetime(o.index)
-        ohlc[t] = o
+        ohlc[t] = read_cached(Path(underlying_dir) / f"{t}.parquet")  # as-traded dividends
     view = DatedView(chains, ohlc, holdout=holdout)
+    filtered_entries: dict = {}  # ticker -> positions the filter really opened (random matches these)
+
+    def ensure_filtered_entries() -> dict:
+        if not filtered_entries:  # filtered not in this run: count its entries with a quiet pass
+            eng = Engine(view, rates, strategies.Filtered(frame),
+                         EngineParams(capital=capital, costs=costs, hedge_every=hedge_every))
+            for t in tickers:
+                filtered_entries[t] = int(eng.run(t, _run_days(t)).daily["n_entries"].sum())
+        return filtered_entries
+
+    def _run_days(t):
+        return [d for d in ohlc[t].index if d >= chains[t]["date"].min() and d < pd.Timestamp(holdout)]
+
     runs = []
     if "always" in strategy_names:
-        runs.append(("always", "", strategies.AlwaysSell(frame)))
+        runs.append(("always", "", lambda: strategies.AlwaysSell(frame)))
     if "filtered" in strategy_names:
-        runs.append(("filtered", f"{variant}>{threshold}", strategies.Filtered(frame)))
+        runs.append(("filtered", f"{variant}>{threshold}", lambda: strategies.Filtered(frame)))
     if "random" in strategy_names:
-        runs += [("random", f"{variant}>{threshold}|seed={s}", strategies.RandomSell(frame, s))
+        runs += [("random", f"{variant}>{threshold}|seed={s}",
+                  lambda s=s: strategies.RandomSell(frame, s, ensure_filtered_entries()))
                  for s in range(n_random)]
     daily, positions, skips = [], [], []
-    for name, extra, strat in runs:
+    for name, extra, make in runs:
+        strat = make()
         pid = params_id(costs, hedge_every, extra)
         eng = Engine(view, rates, strat, EngineParams(capital=capital, costs=costs,
                                                       hedge_every=hedge_every))
         per_ticker = []
         for t in tickers:
-            days = [d for d in ohlc[t].index if d >= chains[t]["date"].min() and d < pd.Timestamp(holdout)]
-            res = eng.run(t, days)
+            res = eng.run(t, _run_days(t))
+            if name == "filtered":
+                filtered_entries[t] = int(res.daily["n_entries"].sum())
             per_ticker.append(res.daily)
             positions.append(res.positions.assign(strategy=name, params=pid))
             skips.append(res.skips.assign(strategy=name, params=pid))

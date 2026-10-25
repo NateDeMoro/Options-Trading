@@ -2,7 +2,9 @@
 
 Open when changing which variants are swept, which windows are reported, or how the registry /
 freeze guards the holdout. Every variant run is recorded in the registry (its count and the
-dispersion of its Sharpe ratios feed the deflated Sharpe). `freeze` stores the registry digest
+dispersion of its filtered-strategy daily Sharpe ratios feed the deflated Sharpe). Every sweep
+spec and the primary are scored on one common sample (from the latest first-entry date across
+specs), so Sharpe ratios, the heatmap and the trial variance compare like with like. `freeze` stores the registry digest
 with the chosen spec; the holdout evaluation (inference.evaluate_holdout) refuses if the registry
 changed afterwards. Pre-holdout only, except the post-holdout crisis windows which stay withheld
 until the holdout has been run.
@@ -90,8 +92,10 @@ class Registry:
         return len({e["id"] for e in self.entries})
 
     def trial_variance(self) -> float:
-        """Use for the variance of the daily active Sharpe across distinct variants (latest run each)."""
-        latest = {e["id"]: e["sharpe_active_daily"] for e in self.entries}
+        """Use for the variance of the filtered strategy's daily Sharpe across distinct variants
+        (latest run each); entries without that field are ignored."""
+        latest = {e["id"]: e["sharpe_filtered_daily"] for e in self.entries
+                  if "sharpe_filtered_daily" in e}
         v = [x for x in latest.values() if x is not None and np.isfinite(x)]
         return float(np.var(v, ddof=1)) if len(v) > 1 else 0.0
 
@@ -112,13 +116,29 @@ def freeze(registry: Registry, spec: Spec, path) -> dict:
 
 # ---- series helpers ---------------------------------------------------------------------------
 
-def trim_to_analysis(daily: pd.DataFrame) -> pd.DataFrame:
-    """Use to start the sample at the first date the always-sell strategy enters a trade
-    (the first date with a defined signal), identically for every strategy and ticker."""
+def first_entry_date(daily: pd.DataFrame):
+    """Use for the first date the always-sell strategy enters a trade (its first defined signal);
+    NaT when it never does."""
     a = daily[(daily["strategy"] == "always") & (daily["n_entries"] > 0)]
-    if a.empty:
-        return daily.iloc[0:0]
-    return daily[daily["date"] >= a["date"].min()]
+    return a["date"].min() if len(a) else pd.NaT
+
+
+def trim_from(daily: pd.DataFrame, start) -> pd.DataFrame:
+    """Use to cut every strategy and ticker to the rows on or after one common start date."""
+    return daily[daily["date"] >= pd.Timestamp(start)]
+
+
+def trim_to_analysis(daily: pd.DataFrame) -> pd.DataFrame:
+    """Use to start one spec's sample at its own first always-sell entry; sweeps use the later
+    common start across specs (common_start) instead."""
+    start = first_entry_date(daily)
+    return daily.iloc[0:0] if pd.isna(start) else trim_from(daily, start)
+
+
+def common_start(dailies) -> pd.Timestamp:
+    """Use for the latest first-entry date across specs' daily frames (NaT if any never enters)."""
+    starts = [first_entry_date(d) for d in dailies]
+    return pd.NaT if not starts or any(pd.isna(x) for x in starts) else max(starts)
 
 
 def returns(daily: pd.DataFrame, strategy: str, ticker: str = "COMBINED", col: str = "ret_excess"
@@ -134,32 +154,43 @@ def active_series(daily: pd.DataFrame, ticker: str = "COMBINED") -> pd.Series:
 
 
 def variant_metrics(daily: pd.DataFrame, ticker: str = "COMBINED") -> dict:
-    """Use for the registry row of one variant: Sharpe of each side, their difference, active Sharpe."""
+    """Use for the registry row of one variant: Sharpe of each side, their difference, the filtered
+    strategy's daily (per-period) Sharpe for the deflated Sharpe, and the active daily Sharpe."""
     f, a = returns(daily, "filtered", ticker), returns(daily, "always", ticker)
     act = active_series(daily, ticker)
     sd = act.std(ddof=1) if len(act) > 1 else float("nan")
     sa = float(act.mean() / sd) if np.isfinite(sd) and sd > 0 else None
     sf, sa_ = metrics.sharpe(f), metrics.sharpe(a)
+    fr = f.dropna()
+    fsd = fr.std(ddof=1) if len(fr) > 1 else float("nan")
+    sf_daily = float(fr.mean() / fsd) if np.isfinite(fsd) and fsd > 0 else None
     clean = lambda x: None if x is None or not np.isfinite(x) else float(x)
     return {"sharpe_filtered": clean(sf), "sharpe_always": clean(sa_),
             "sharpe_diff": clean(sf - sa_) if np.isfinite(sf) and np.isfinite(sa_) else None,
-            "sharpe_active_daily": clean(sa), "n_obs": int(len(act))}
+            "sharpe_filtered_daily": clean(sf_daily), "sharpe_active_daily": clean(sa),
+            "n_obs": int(len(act))}
 
 
 def run_sweep(specs, run_fn, registry: Registry) -> pd.DataFrame:
     """Use to run each spec via run_fn(spec) -> daily frame and tabulate it per ticker.
 
-    Every spec is recorded in the registry (COMBINED metrics). The table has one row per
-    (spec, ticker) with the Sharpe of filtered and always-sell and their difference.
+    Every spec is first run, then all are trimmed to one common start (the latest first-entry date
+    across specs; column `common_start`) before anything is scored or recorded, so the registry
+    Sharpe ratios, the trial variance and the heatmap share one sample. Every spec is recorded in
+    the registry (COMBINED metrics). The table has one row per (spec, ticker) with the Sharpe of
+    filtered and always-sell and their difference.
     """
+    specs = list(specs)
+    dailies = [run_fn(spec) for spec in specs]
+    start = common_start(dailies)
     rows = []
-    for spec in specs:
-        daily = trim_to_analysis(run_fn(spec))
+    for spec, daily in zip(specs, dailies):
+        daily = daily.iloc[0:0] if pd.isna(start) else trim_from(daily, start)
         registry.record(spec, variant_metrics(daily, "COMBINED"))
         for t in sorted(daily["ticker"].unique()):
             lv = THRESHOLDS[spec.variant].index(spec.threshold) if spec.threshold in THRESHOLDS[spec.variant] else None
             rows.append({**asdict(spec), "id": spec.id, "level": lv, "ticker": t,
-                         **variant_metrics(daily, t)})
+                         "common_start": start, **variant_metrics(daily, t)})
     return pd.DataFrame(rows)
 
 

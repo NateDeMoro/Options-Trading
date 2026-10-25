@@ -2,9 +2,10 @@
 
 Open when changing what triggers a new straddle or the random baseline. All three read one signal
 frame (date, ticker, signal) so they share the same eligible days (signal defined); always-sell and
-random-sell are compared with the filter over those days only. Random-sell enters exactly
-round(rate * eligible days) days per ticker, drawn without replacement from a seeded generator,
-where rate is the filter's per-ticker entry rate.
+random-sell are compared with the filter over those days only. Random-sell draws, per ticker and
+without replacement from a seeded generator, as many eligible days as the filter actually entered
+(positions opened after skips, passed as `entries`); without that it falls back to the filter's
+signal count.
 """
 import zlib
 
@@ -58,16 +59,21 @@ class Filtered(Strategy):
 
 
 class RandomSell(Strategy):
-    """Use for the random baseline: the filter's per-ticker entry count on random eligible days."""
+    """Use for the random baseline: the filter's per-ticker entry count on random eligible days.
 
-    def __init__(self, frame: pd.DataFrame, seed: int):
+    entries: ticker -> positions the filter really opened (after skipped days); without it the
+    count is the number of days the signal fired, which overstates the filter's exposure.
+    """
+
+    def __init__(self, frame: pd.DataFrame, seed: int, entries: dict | None = None):
         self.days = {}
         for t, g in frame.groupby("ticker"):
             elig = g.loc[g["eligible"], "date"].sort_values().to_numpy()
             if len(elig) == 0:
                 self.days[t] = set()
                 continue
-            k = int(g["sell"].sum())
+            k = int(g["sell"].sum()) if entries is None else int(entries.get(t, 0))
+            k = min(k, len(elig))
             rng = np.random.default_rng([seed, zlib.crc32(str(t).encode())])  # per ticker: independent of the ticker set
             idx = rng.choice(len(elig), size=k, replace=False)
             self.days[t] = set(pd.DatetimeIndex(elig[idx]))

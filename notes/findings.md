@@ -23,9 +23,9 @@ Status: fixed = merged or on a fix branch; open = known, not yet fixed; accepted
 | 8 | Missing previous-day volume recorded as 0 | Phase 1 gate | Good quotes flagged stale; days skipped | Unknown volume is NaN and not treated as stale; empty reports retried | fixed |
 | 9 | `.gitignore` entry `data/` also ignored the `vrp/data/` source package | Phase 1 implementation | Data-layer code silently missing from the public repo | Anchored to `/data/` | fixed |
 | 10 | Download hung 5 hours: vendor client sets no request timeout | Monitoring the full download | Silent partial dataset | 300 s gRPC deadline per call, retried | fixed |
-| 11 | Share splits and distributions ignored: XLE and XLK split 2:1 on 2025-12-05 (in the holdout); XLF's 2016-09-19 XLRE distribution moved its options to an adjusted root | Full code review, confirmed in downloaded data | Fake one-day losses of ~40-50% of open notional in the holdout and ~18% for XLF in-sample; would dominate the headline | Close positions before a corporate action and block entries whose expiry crosses it; restore as-traded dividends | open |
-| 12 | Moneyness filter's forward guess can be hijacked by a zero-priced quote, permanently dropping at-the-money strikes from the cache | Full code review (synthetic repro) | Sells a ~14% out-of-the-money "straddle" or skips the day | Exclude zero and crossed quotes from the guess; detect and re-fetch affected days | open |
-| 13 | yfinance dividends are split-adjusted (XLE/XLK halved for all history) | Full code review | Spot and hedge dividends slightly off; fewer early assignments, mildly optimistic | Restore as-traded amounts | open |
+| 11 | Share splits and distributions ignored: XLE and XLK split 2:1 on 2025-12-05 (in the holdout); XLF's 2016-09-19 XLRE distribution moved its options to an adjusted root | Full code review, confirmed in downloaded data | Fake one-day losses of ~40-50% of open notional in the holdout and ~18% for XLF in-sample; would dominate the headline | Close positions before a corporate action and block entries whose expiry crosses it; restore as-traded dividends | fixed |
+| 12 | Moneyness filter's forward guess can be hijacked by a zero-priced quote, permanently dropping at-the-money strikes from the cache | Full code review (synthetic repro) | Sells a ~14% out-of-the-money "straddle" or skips the day | Exclude zero and crossed quotes from the guess; detect and re-fetch affected days | fixed (code); run `--find-suspect-days` and re-fetch after the download |
+| 13 | yfinance dividends are split-adjusted (XLE/XLK halved for all history) | Full code review | Spot and hedge dividends slightly off; fewer early assignments, mildly optimistic | Restore as-traded amounts | fixed |
 
 ## Volatility model and signal
 
@@ -33,10 +33,10 @@ Status: fixed = merged or on a fix branch; open = known, not yet fixed; accepted
 |---|---|---|---|---|---|
 | 14 | One signal variant blanked for a year after any single missing day | Phase 2 gate | Variant comparison biased by silent coverage loss | Trading-calendar alignment, 80% coverage rule | fixed |
 | 15 | Missing interest rates silently became 0% | Phase 2 gate | IV, forward and spot quietly wrong in the 5% rate years | Hard error | fixed |
-| 16 | Forecast ignored the decision day's own move up to 15:45 while IV already reflects it | Full code review | Filter fires right after shocks; signal partly measures "today moved" | HAR as of the 15:45 spot; target is the following 21 days | open |
-| 17 | Ex-dividend price drops counted as volatility | Full code review | XLE forecast ~1 vol point high in high-dividend years | Realized vol on dividend-adjusted returns | open |
-| 18 | QLIKE scored HAR with the square of its expected vol (understates expected variance by exp(sigma^2)) | Full code review | Could flip a close HAR vs trailing-RV ranking | Score with the expected variance | open |
-| 30 | 30-day IV interpolated in calendar time across weekends | Full code review | IV30 ~1% high on Mondays; filter fires slightly more often | Interpolate in trading-day time | open |
+| 16 | Forecast ignored the decision day's own move up to 15:45 while IV already reflects it | Full code review | Filter fires right after shocks; signal partly measures "today moved" | HAR as of the 15:45 spot; target is the following 21 days | fixed |
+| 17 | Ex-dividend price drops counted as volatility | Full code review | XLE forecast ~1 vol point high in high-dividend years | Realized vol on dividend-adjusted returns | fixed |
+| 18 | QLIKE scored HAR with the square of its expected vol (understates expected variance by exp(sigma^2)) | Full code review | Could flip a close HAR vs trailing-RV ranking | Score with the expected variance | fixed |
+| 30 | 30-day IV interpolated in calendar time across weekends | Full code review | IV30 ~1% high on Mondays; filter fires slightly more often | Interpolate in trading-day time | fixed |
 
 ## Backtest engine
 
@@ -44,9 +44,9 @@ Status: fixed = merged or on a fix branch; open = known, not yet fixed; accepted
 |---|---|---|---|---|---|
 | 19 | Known-answer test passed only after the seeds were changed | Phase 3 gate | A test tuned to pass proves nothing; could have hidden a real bias | 60 fresh paths showed no bias (t = -0.18); test uses contiguous seeds and a theory-justified bound | fixed |
 | 20 | Random baseline's draws depended on which other tickers were in the run | Phase 3 gate | Baseline not reproducible per ticker | Seeded per ticker | fixed |
-| 21 | Options with no usable quote priced at their last (calm) IV | Full code review | Crisis drawdowns and tail losses understated (total P&L unaffected) | Mark at the current at-the-money IV | open |
-| 22 | Random baseline matched the filter's signal count, not its realized trades | Full code review | Baseline exposure differs from the filter's | Match realized entries | open |
-| 23 | Combined portfolio divided by 3x capital before all tickers had data | Full code review | Early combined returns misstated | Use capital of the tickers present | open |
+| 21 | Options with no usable quote priced at their last (calm) IV | Full code review | Crisis drawdowns and tail losses understated (total P&L unaffected) | Mark at the current at-the-money IV | fixed |
+| 22 | Random baseline matched the filter's signal count, not its realized trades | Full code review | Baseline exposure differs from the filter's | Match realized entries | fixed |
+| 23 | Combined portfolio divided by 3x capital before all tickers had data | Full code review | Early combined returns misstated | Use capital of the tickers present | fixed |
 
 ## Statistics and reporting
 
@@ -54,8 +54,8 @@ Status: fixed = merged or on a fix branch; open = known, not yet fixed; accepted
 |---|---|---|---|---|---|
 | 24 | Worst week and worst month computed by row position, so both equalled total return | Phase 4 gate | Wrong headline risk numbers | Calendar-based | fixed |
 | 25 | Crisis table summed all random-sell draws | Phase 4 gate | Baseline crisis losses inflated ~1000x | Median per draw | fixed |
-| 26 | Deflated Sharpe applied to filtered-minus-always returns (the skipped trades), not the filtered Sharpe | Full code review (simulated: bootstrap p ~ 0, DSR 0.02) | Would reject a filter that genuinely improves Sharpe; flips the headline | Deflate the filtered strategy's own Sharpe | open |
-| 27 | Bootstrap block length estimator mostly noise and capped too low | Full code review (AR(1) simulation) | Confidence interval width partly random; too narrow for persistent P&L | Proper Politis-White estimate | open |
-| 28 | Signal variants scored over different start dates | Full code review | Robustness table and deflated-Sharpe trial variance distorted | Common start date | open |
-| 29 | One-sided p-value next to a two-sided interval; p-values could print as exactly 0 | Full code review | Inconsistent or overstated significance | Consistent sidedness and a +1 correction | open |
-| 31 | Hedge financing at the plain T-bill rate (no borrow spread); margin reported but not enforced | Full code review | Mildly optimistic | Stated in README limitations | accepted |
+| 26 | Deflated Sharpe applied to filtered-minus-always returns (the skipped trades), not the filtered Sharpe | Full code review (simulated: bootstrap p ~ 0, DSR 0.02) | Would reject a filter that genuinely improves Sharpe; flips the headline | Deflate the filtered strategy's own Sharpe | fixed |
+| 27 | Bootstrap block length estimator mostly noise and capped too low | Full code review (AR(1) simulation) | Confidence interval width partly random; too narrow for persistent P&L | Proper Politis-White estimate | fixed |
+| 28 | Signal variants scored over different start dates | Full code review | Robustness table and deflated-Sharpe trial variance distorted | Common start date | fixed |
+| 29 | One-sided p-value next to a two-sided interval; p-values could print as exactly 0 | Full code review | Inconsistent or overstated significance | Consistent sidedness and a +1 correction | fixed |
+| 31 | Hedge financing at the plain T-bill rate (no borrow spread); margin reported but not enforced | Full code review | Mildly optimistic | Stated in README limitations | accepted (documented in README) |

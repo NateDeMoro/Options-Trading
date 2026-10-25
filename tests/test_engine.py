@@ -218,3 +218,122 @@ def test_engine_raises_when_no_run_day_has_a_snapshot():
     eng = Engine(_view(ohlc, chain), _rates(ohlc), Always(), EngineParams(costs=CostModel.free_mid()))
     with pytest.raises(ValueError, match="none match"):
         eng.run("XLE", list(other.index))
+
+
+# ---- corporate actions ------------------------------------------------------------------------
+
+def _split_path(n=70, split_at=40, factor=2.0, vol=0.2, seed=1):
+    """GBM path (the split-adjusted twin) plus the same path as traded with a split on `split_at`."""
+    from tests.synthetic import gbm_ohlc
+    base = gbm_ohlc(n, vol=vol, seed=seed, start="2020-01-06")
+    base = base.assign(dividends=0.0, splits=0.0, close_traded=base["close"])
+    traded = base.copy()
+    price_cols = [traded.columns.get_loc(c) for c in ("open", "high", "low", "close_traded")]
+    traded.iloc[:split_at, price_cols] *= factor
+    traded.iloc[split_at, traded.columns.get_loc("splits")] = factor
+    return base, traded  # traded["close"] stays split-adjusted, like yfinance
+
+
+def _traded_chain(traded, **kw):
+    """Chain priced at the as-traded spot (what the vendor quoted on each day)."""
+    return chains_for_path(traded.assign(close=traded["close_traded"]), 0.2, **kw)
+
+
+def test_entries_whose_expiry_crosses_an_action_are_blocked():
+    base, traded = _split_path()
+    a = traded.index[40]
+    res = _run(traded, _traded_chain(traded), costs=CostModel.bidask())
+    pos = res.positions
+    assert not ((pos["entry_date"] < a) & (pos["expiration"] >= a)).any()
+    assert (pos["status"] != "corporate_action").all()  # nothing was left open to close
+    assert "corporate_action" in set(res.skips["reason"])
+    d = res.daily.set_index("date")
+    assert (d.loc[a:, "n_entries"] > 0).any()  # entries resume on the action date
+    assert d["pnl_total"].min() > -0.05 * 1_000_000  # no fake split loss
+
+
+def test_open_straddles_close_the_day_before_an_action():
+    base, traded = _split_path()
+    a, day_before = traded.index[40], traded.index[39]
+    res = _run(traded, _traded_chain(traded, half_spread=0.05), costs=CostModel.bidask(),
+               block_action_crossing=False)
+    pos = res.positions
+    ca = pos[pos["status"] == "corporate_action"]
+    assert len(ca) > 5
+    assert (ca["expiration"] >= a).all() and (ca["entry_date"] < a).all()
+    d = res.daily.set_index("date")
+    assert d.loc[day_before, "n_corp_closed"] == len(ca) == d["n_corp_closed"].sum()
+    assert d.loc[a, "n_open"] <= d.loc[a, "n_entries"]  # only today's new entry can be open
+    # buy-back at the ask adds spread cost on top of the entry cost
+    assert (ca["pnl_cost"] > ca["entry_cost"]).all()
+
+
+def test_closing_before_the_split_leaves_no_fake_loss_versus_unsplit_twin():
+    base, traded = _split_path()
+    a = traded.index[40]
+    unsplit = _run(base, chains_for_path(base, 0.2), costs=CostModel.free_mid())
+    split = _run(traded, _traded_chain(traded), costs=CostModel.free_mid(),
+                 block_action_crossing=False)
+    day, twin = split.daily.set_index("date"), unsplit.daily.set_index("date")
+    assert abs(day.loc[a, "pnl_total"] - twin.loc[a, "pnl_total"]) < 0.02 * 1_000_000
+    assert day["pnl_total"].min() > -0.05 * 1_000_000
+    # P&L through the action is within noise of the twin's (same path, no split)
+    through = slice(traded.index[35], traded.index[45])
+    assert abs(day.loc[through, "pnl_total"].sum() - twin.loc[through, "pnl_total"].sum()) \
+        < 0.05 * 1_000_000
+
+
+def test_no_splits_means_no_action_handling():
+    ohlc = flat_ohlc(60)
+    res = _run(ohlc, chains_for_path(ohlc, 0.2))
+    assert (res.positions["status"] != "corporate_action").all()
+    assert (res.daily["n_corp_closed"] == 0).all()
+    assert "corporate_action" not in set(res.skips["reason"])
+
+
+def test_unmarkable_day_before_an_action_closes_at_carried_marks():
+    base, traded = _split_path(split_at=41)  # day before is a Monday: no expiry settles that day
+    day_before = traded.index[40]
+    chain = _traded_chain(traded)
+    chain = chain[chain["date"] != day_before]
+    res = _run(traded, chain, costs=CostModel.free_mid(), block_action_crossing=False)
+    d = res.daily.set_index("date")
+    assert d.loc[day_before, "n_corp_closed"] > 0 and d.loc[day_before, "n_open"] == 0
+    assert d.loc[day_before, "pnl_hedge"] == 0  # no 15:45 spot: hedge unwound where it was marked
+
+
+# ---- model marks ------------------------------------------------------------------------------
+
+def _iv_jump_chain(ohlc, jump_at, lo=0.2, hi=0.4):
+    a, b = chains_for_path(ohlc, lo), chains_for_path(ohlc, hi)
+    return pd.concat([a[a["date"] < jump_at], b[b["date"] >= jump_at]], ignore_index=True)
+
+
+def test_unquoted_leg_is_marked_at_the_days_atm_iv_not_the_last_iv():
+    ohlc = flat_ohlc(40)
+    jump_at = ohlc.index[10]
+    clean = _iv_jump_chain(ohlc, jump_at)
+    holed = clean.copy()
+    atm = (holed["date"] == jump_at) & (holed["strike"] == 100.0)
+    holed.loc[atm, "flag_any"] = True  # the at-the-money legs have no usable quote that day
+    a = _run(ohlc, clean, strat=_OnlyFirst())
+    b = _run(ohlc, holed, strat=_OnlyFirst())
+    d_a, d_b = a.daily.set_index("date"), b.daily.set_index("date")
+    assert d_b.loc[jump_at, "n_model_marks"] == 2 and d_a.loc[jump_at, "n_model_marks"] == 0
+    # IV doubled: the liability jumps; the model mark at today's ATM IV reproduces the quoted mark
+    assert d_a.loc[jump_at, "pnl_option"] < -1000
+    assert d_b.loc[jump_at, "pnl_option"] == pytest.approx(d_a.loc[jump_at, "pnl_option"], rel=0.02)
+
+
+def test_model_mark_falls_back_to_last_iv_when_the_expiry_has_no_atm_iv():
+    ohlc = flat_ohlc(40)
+    chain = chains_for_path(ohlc, 0.2)
+    day = ohlc.index[10]
+    # keep only strike 100 puts and calls at the position's expiry: no OTM bracket, so no ATM IV
+    first = _run(ohlc, chain, strat=_OnlyFirst()).positions.iloc[0]
+    holed = chain[~((chain["date"] == day) & (chain["expiration"] == first["expiration"])
+                    & (chain["strike"] != 100.0))].copy()
+    holed.loc[(holed["date"] == day) & (holed["expiration"] == first["expiration"]), "flag_any"] = True
+    res = _run(ohlc, holed, strat=_OnlyFirst())
+    assert res.daily.set_index("date").loc[day, "n_model_marks"] == 2
+    assert np.isfinite(res.daily["pnl_total"]).all()

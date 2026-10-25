@@ -58,3 +58,21 @@ def test_missing_model_is_skipped():
 
 def test_qlike_finite_when_realized_is_zero():
     assert np.isfinite(evaluate.qlike([0.0, 0.2], [0.2, 0.2]))
+
+
+def test_qlike_uses_expected_variance_when_given():
+    r, f = np.array([0.2, 0.3]), np.array([0.2, 0.2])
+    var = f ** 2 * np.exp(0.09)  # the log-normal model's expected variance exceeds f^2
+    ratio = r ** 2 / var
+    assert evaluate.qlike(r, f, var) == pytest.approx(np.mean(ratio - np.log(ratio) - 1))
+    assert evaluate.qlike(r, f, var) != pytest.approx(evaluate.qlike(r, f))
+
+
+def test_har_scored_with_its_variance_column():
+    dates = pd.date_range("2020-01-01", periods=60)
+    real = np.linspace(0.15, 0.25, 60)
+    df = pd.DataFrame({"date": dates, "ticker": "SPY", "realized": real, "har": real,
+                       "har_var": real ** 2 * np.exp(0.2), "rv21": real, "iv30": real})
+    res = evaluate.evaluate_forecasts(df).set_index("model")["qlike"]
+    assert res["har"] == pytest.approx(evaluate.qlike(real, real, real ** 2 * np.exp(0.2)))
+    assert res["rv21"] == pytest.approx(0.0, abs=1e-12)  # no variance column: squared vol

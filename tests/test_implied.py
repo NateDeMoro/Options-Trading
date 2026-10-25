@@ -96,7 +96,7 @@ def test_flagged_quotes_are_ignored():
 def test_iv30_for_day():
     day = bs_chain(DATE, 100.0, 0.2, [21, 45], STRIKES)
     out = implied.iv30_for_day(day, DATE, 0.0)
-    assert out["iv30"] == pytest.approx(0.2, abs=1e-6)
+    assert out["iv30"] == pytest.approx(0.2, abs=0.004)  # flat in calendar time, not trading time
     assert out["spot"] == pytest.approx(100.0, abs=1e-6)
 
 
@@ -113,3 +113,43 @@ def test_implied_forward_ignores_duplicate_quotes():
     T = 30 / 365
     base = implied.implied_forward(day, 0.04, T)
     assert implied.implied_forward(pd.concat([day, day]), 0.04, T) == pytest.approx(base)
+
+
+def _flat_trading_variance_term(date, daily_vol, dtes):
+    """Term where total variance grows by a constant amount per trading day (weekdays)."""
+    rows = []
+    for dte in dtes:
+        exp = pd.Timestamp(date) + pd.Timedelta(days=dte)
+        tdays = implied.trading_days_after(date, exp)
+        T = dte / 365
+        rows.append({"expiration": exp, "dte": dte, "T": T, "forward": 100.0,
+                     "atm_iv": math.sqrt(daily_vol ** 2 * tdays / T), "tdays": tdays})
+    return pd.DataFrame(rows)
+
+
+def test_trading_days_after_counts_weekdays_and_holidays():
+    from vrp.data.calendar import TradingCalendar
+    assert implied.trading_days_after("2020-03-06", "2020-03-09") == 1  # Fri -> Mon
+    assert implied.trading_days_after("2020-03-02", "2020-03-06") == 4
+    cal = TradingCalendar({pd.Timestamp("2020-03-04").date()}, {})
+    assert implied.trading_days_after("2020-03-02", "2020-03-06", cal) == 3
+
+
+def test_thirty_day_interpolates_in_trading_day_time():
+    date = "2020-03-02"  # Monday
+    term = _flat_trading_variance_term(date, 0.012, [21, 45])
+    target = implied.trading_days_after(date, pd.Timestamp(date) + pd.Timedelta(days=30))
+    got = implied.constant_maturity_iv(term, target_tdays=target)
+    assert got == pytest.approx(math.sqrt(0.012 ** 2 * target / (30 / 365)), rel=1e-9)
+    # calendar-time interpolation of the same term is biased (the weekend counts as variance)
+    assert implied.constant_maturity_iv(term) != pytest.approx(got, rel=1e-4)
+
+
+def test_thirty_day_trading_time_respects_holidays():
+    from vrp.data.calendar import TradingCalendar
+    date = "2020-03-02"
+    cal = TradingCalendar({dt for dt in [pd.Timestamp("2020-03-27").date()]}, {})
+    day = pd.concat([bs_chain(date, 100.0, v, [d], STRIKES) for d, v in {21: 0.2, 45: 0.3}.items()])
+    plain = implied.iv30_for_day(day, date, 0.0)["iv30"]
+    holiday = implied.iv30_for_day(day, date, 0.0, calendar=cal)["iv30"]
+    assert holiday != pytest.approx(plain, abs=1e-6)

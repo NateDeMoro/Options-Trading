@@ -113,3 +113,28 @@ def test_flow_addition():
     b = Flow(cash=1, cost=1)
     s = a + b
     assert (s.cash, s.pnl_option, s.pnl_hedge, s.cost, s.hedge_notional) == (2, 2, 3, 5, 5)
+
+
+def test_close_buys_back_at_fills_and_unwinds_hedge_at_spot():
+    p = _pos()
+    p.rehedge({"C": 0.6, "P": -0.4}, spot=100.0, hedge_bps=0.0)
+    p.mark({"C": 3.4, "P": 2.4}, {"C": 0.2, "P": 0.2}, spot=102.0)  # marks at mid
+    h = p.hedge_shares
+    before = p.totals
+    f = p.close({"C": 3.5, "P": 2.5}, spot=102.0, hedge_bps=10.0, reason="corporate_action")
+    assert p.closed and p.close_reason == "corporate_action" and not p.open_legs()
+    # option cost is the gap between today's mid mark and the buy-back fill; no extra option P&L
+    assert f.pnl_option == pytest.approx(0.0)
+    assert f.cost == pytest.approx((0.1 + 0.1) * 200 + 10 / 1e4 * abs(h) * 102.0)
+    assert f.cash == pytest.approx(-(3.5 + 2.5) * 200 + h * 102.0 - 10 / 1e4 * abs(h) * 102.0)
+    assert f.pnl_hedge == pytest.approx(0.0)  # already marked at this spot
+    assert p.hedge_shares == 0.0 and p.equity_value() == 0.0
+    assert p.totals.pnl_total == pytest.approx(before.pnl_total - f.cost)
+
+
+def test_close_with_assigned_call_only_buys_back_the_put():
+    p = _pos()
+    p.assign_call(105.0)
+    f = p.close({"P": 1.0}, spot=105.0, hedge_bps=0.0, reason="corporate_action")
+    assert f.cash == pytest.approx(-1.0 * 200)
+    assert p.closed

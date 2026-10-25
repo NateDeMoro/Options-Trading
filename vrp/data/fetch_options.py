@@ -87,14 +87,18 @@ def with_deadline(client, seconds: float = config.FETCH_TIMEOUT_SECONDS):
 def moneyness_filter(df: pd.DataFrame, window: float = config.MONEYNESS_WINDOW) -> pd.DataFrame:
     """Use when trimming a raw chain to strikes near the money without an underlying price.
 
-    Per expiry, the forward proxy is the strike where call and put mids are closest; keep strikes
-    within +/- window of it. Expiries with no call-put pair are dropped. (The vendor strike_range
-    filter is unreliable on old data, so this runs locally.)
+    Per expiry, the forward proxy is the strike where call and put mids are closest, using only
+    quotes with a positive bid, a positive ask and ask >= bid (a zero or crossed quote would pull
+    the proxy to a far strike and drop the at-the-money strikes); keep strikes within +/- window
+    of it. Expiries with no valid call-put pair are dropped. (The vendor strike_range filter is
+    unreliable on old data, so this runs locally.)
     """
     if df.empty:
         return df
     d = df.assign(_mid=(df["bid"] + df["ask"]) / 2, _r=df["right"].astype(str).str.upper().str[0])
-    piv = d.pivot_table(index=["expiration", "strike"], columns="_r", values="_mid", aggfunc="first")
+    valid = (d["bid"] > 0) & (d["ask"] > 0) & (d["ask"] >= d["bid"])
+    piv = d[valid].pivot_table(index=["expiration", "strike"], columns="_r", values="_mid",
+                               aggfunc="first")
     if not {"C", "P"} <= set(piv.columns):
         return df.iloc[0:0]
     piv = piv.dropna(subset=["C", "P"])

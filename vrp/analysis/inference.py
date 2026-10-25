@@ -2,8 +2,9 @@
 
 Open when changing the significance tests behind the primary hypothesis. The bootstrap resamples
 the same dates for both strategies (paired), so the difference keeps their dependence. The
-deflated Sharpe (Bailey and Lopez de Prado) discounts the best of N tried variants; it works on
-per-period (daily) Sharpe ratios, not annualized ones.
+deflated Sharpe (Bailey and Lopez de Prado) discounts the best of N tried variants and is applied
+to the filtered strategy's own daily excess-return Sharpe; it works on per-period (daily) Sharpe
+ratios, not annualized ones. The bootstrap, not the deflated Sharpe, tests filtered against always.
 """
 import json
 import math
@@ -22,10 +23,15 @@ EULER_GAMMA = 0.5772156649015329
 
 
 def optimal_block_length(x, max_lag: int | None = None) -> float:
-    """Use for the mean block length of the stationary bootstrap (Politis-White style, flat-top).
+    """Use for the mean block length of the stationary bootstrap (Politis-White 2004, with the
+    Patton-Politis-White 2009 correction).
 
-    b = (2 G^2 / D)^(1/3) n^(1/3) with G = sum of lag-weighted autocovariances and D = 2 g(0)^2,
-    where g(0) is the weighted two-sided autocovariance sum. Floored at 1, capped at n^(1/2).
+    Steps: pick the lag window M = 2 m, where m is the smallest lag after which K_N = max(5,
+    ceil(log10 n)) consecutive autocorrelations all stay inside +/- 2 sqrt(log10(n) / n) (m is
+    capped at ceil(sqrt n) + K_N); weight autocovariances with the flat-top trapezoid window
+    to get G = sum lam(k/M)|k| R(k) and g0 = sum lam(k/M) R(k) over |k| <= M; then
+    b = (2 G^2 / D)^(1/3) n^(1/3) with D = 2 g0^2. Floored at 1 and capped at
+    ceil(min(3 sqrt n, n / 3)). `max_lag` overrides M.
     """
     x = np.asarray(x, dtype=float)
     x = x[np.isfinite(x)]
@@ -33,17 +39,33 @@ def optimal_block_length(x, max_lag: int | None = None) -> float:
     if n < 10:
         return 1.0
     x = x - x.mean()
-    m = max_lag or int(np.ceil(np.sqrt(n)))
-    acov = np.array([np.dot(x[: n - k], x[k:]) / n for k in range(m + 1)])
-    k = np.arange(1, m + 1)
-    w = np.where(k / m <= 0.5, 1.0, 2 * (1 - k / m))  # flat-top (trapezoid) window
-    g = acov[0] + 2 * np.sum(w * acov[1:])
-    cap = np.sum(2 * w * k * acov[1:])
-    d = 2 * g ** 2
+    k_n = max(5, int(math.ceil(math.log10(n))))
+    m_cap = min(int(math.ceil(math.sqrt(n))) + k_n, n - 1)
+    acov = np.array([np.dot(x[: n - k], x[k:]) / n for k in range(m_cap + 1)])
+    if acov[0] <= 0:
+        return 1.0
+    if max_lag is None:
+        rho = np.abs(acov[1:] / acov[0])
+        quiet = rho < 2.0 * math.sqrt(math.log10(n) / n)
+        m_hat = m_cap  # no quiet stretch found: use the cap
+        for m in range(0, m_cap - k_n + 1):
+            if quiet[m: m + k_n].all():
+                m_hat = m
+                break
+        big_m = min(2 * max(m_hat, 1), m_cap)
+    else:
+        big_m = min(int(max_lag), m_cap)
+    k = np.arange(1, big_m + 1)
+    s = k / big_m
+    lam = np.where(s <= 0.5, 1.0, 2.0 * (1.0 - s))  # flat-top (trapezoid) lag window
+    g0 = acov[0] + 2.0 * np.sum(lam * acov[1: big_m + 1])
+    big_g = 2.0 * np.sum(lam * k * acov[1: big_m + 1])
+    d = 2.0 * g0 ** 2
     if d <= 0 or not np.isfinite(d):
         return 1.0
-    b = (2 * cap ** 2 / d) ** (1 / 3) * n ** (1 / 3)
-    return float(min(max(b, 1.0), math.sqrt(n)))
+    b = (2.0 * big_g ** 2 / d) ** (1 / 3) * n ** (1 / 3)
+    b_max = math.ceil(min(3.0 * math.sqrt(n), n / 3.0))
+    return float(min(max(b, 1.0), b_max))
 
 
 def stationary_indices(n: int, mean_block: float, rng: np.random.Generator) -> np.ndarray:
@@ -64,8 +86,12 @@ def bootstrap_sharpe_diff(a: pd.Series, b: pd.Series, n_boot: int = 2000, block:
                           seed: int = 0, alpha: float = 0.05) -> dict:
     """Use to test Sharpe(a) - Sharpe(b) (annualized) with a paired stationary block bootstrap.
 
-    p_value is one-sided: the share of bootstrap differences, recentred on zero, at or above the
-    observed difference. The block length defaults to the automatic choice on the return difference.
+    p_value is one-sided (H1: the difference is above zero): (1 + the number of bootstrap
+    differences, recentred on zero, at or above the observed difference) / (1 + draws), so it is
+    never exactly zero. ci_low / ci_high are the two-sided (1 - alpha) percentile interval;
+    ci_low_1s is the one-sided lower (1 - alpha) bound matching the one-sided p-value (p_value
+    below alpha roughly when ci_low_1s is above zero). The block length defaults to the automatic
+    choice on the return difference.
     """
     df = pd.concat([a, b], axis=1, join="inner").dropna()
     x, y = df.iloc[:, 0].to_numpy(), df.iloc[:, 1].to_numpy()
@@ -79,9 +105,12 @@ def bootstrap_sharpe_diff(a: pd.Series, b: pd.Series, n_boot: int = 2000, block:
         draws[i] = sharpe(pd.Series(x[ix])) - sharpe(pd.Series(y[ix]))
     draws = draws[np.isfinite(draws)]
     lo, hi = np.quantile(draws, [alpha / 2, 1 - alpha / 2])
+    lo_1s = np.quantile(draws, alpha)
     centred = draws - draws.mean()
+    p_value = (1 + np.sum(centred >= diff - 1e-12)) / (1 + len(draws))
     return {"diff": float(diff), "ci_low": float(lo), "ci_high": float(hi),
-            "p_value": float((centred >= diff - 1e-12).mean()), "block_length": float(blk),
+            "ci_low_1s": float(lo_1s),
+            "p_value": float(p_value), "block_length": float(blk),
             "n_obs": int(n), "n_boot": int(len(draws))}
 
 
@@ -109,9 +138,15 @@ def deflated_sharpe(sr: float, n_trials: int, var_trials: float, n_obs: int, ske
     return float(norm.cdf(z))
 
 
-def deflated_from_series(active: pd.Series, n_trials: int, var_trials: float) -> dict:
-    """Use to deflate a selected variant's Sharpe from its daily return series (annualized reported)."""
-    r = active.dropna()
+def deflated_from_series(returns: pd.Series, n_trials: int, var_trials: float) -> dict:
+    """Use to deflate a selected variant's own Sharpe from its daily excess-return series
+    (annualized reported).
+
+    Pass the filtered strategy's returns, with n_trials and var_trials from the registry's filtered
+    daily Sharpe ratios. (The filtered-minus-always series is the skipped trades, not the
+    strategy; the paired bootstrap tests the difference against always-sell.)
+    """
+    r = returns.dropna()
     sd = r.std(ddof=1)
     sr = float(r.mean() / sd) if sd > 0 else float("nan")
     dsr = deflated_sharpe(sr, n_trials, var_trials, len(r), float(r.skew()),

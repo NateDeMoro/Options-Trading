@@ -59,16 +59,18 @@ def headline_table(daily: pd.DataFrame) -> pd.DataFrame:
 
 
 def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int) -> pd.DataFrame:
-    """Use for the primary test: bootstrap of the Sharpe difference, deflated Sharpe, random rank."""
+    """Use for the primary tests: paired bootstrap of filtered minus always-sell Sharpe; deflated
+    Sharpe of the filtered strategy's own Sharpe (trials and variance from the registry's filtered
+    Sharpes); and the random-sell rank (share at or above the filter, with a +1 correction)."""
     f = robustness.returns(daily, "filtered")
     a = robustness.returns(daily, "always")
     boot = inference.bootstrap_sharpe_diff(f, a, n_boot=n_boot)
-    dsr = inference.deflated_from_series(robustness.active_series(daily), max(registry.n_variants(), 1),
-                                         registry.trial_variance())
+    dsr = inference.deflated_from_series(f, max(registry.n_variants(), 1), registry.trial_variance())
     rnd = daily[(daily["strategy"] == "random") & (daily["ticker"] == "COMBINED")]
     sr_rand = [metrics.sharpe(g.set_index("date")["ret_excess"]) for _, g in rnd.groupby("params")]
     sf = metrics.sharpe(f)
-    share = float((pd.Series(sr_rand) >= sf).mean()) if sr_rand and np.isfinite(sf) else float("nan")
+    share = (float((1 + (pd.Series(sr_rand) >= sf).sum()) / (1 + len(sr_rand)))
+             if sr_rand and np.isfinite(sf) else float("nan"))
     return pd.DataFrame([{"sharpe_filtered": sf, "sharpe_always": metrics.sharpe(a), **boot, **dsr,
                           "n_random": len(sr_rand), "share_random_at_or_above_filtered": share}])
 
@@ -85,12 +87,17 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
     registry = Registry(registry_path)
     frozen = Path(freeze_path).exists()
     grid_path = tables_dir / "robustness_grid.csv"
-    primary = robustness.trim_to_analysis(_primary_rows(run_fn(PRIMARY, n_random), PRIMARY))
+    primary = _primary_rows(run_fn(PRIMARY, n_random), PRIMARY)
     if frozen and grid_path.exists():
         grid = pd.read_csv(grid_path)  # the registry is locked; reuse the stored sweep
+        if "common_start" in grid:
+            grid["common_start"] = pd.to_datetime(grid["common_start"])
     else:
         grid = robustness.run_sweep(robustness.grid_specs(), run_fn, registry)
         grid.to_csv(grid_path, index=False)
+    # the primary shares the sweep's common start (its own first entry for an old stored grid)
+    start = grid["common_start"].dropna().min() if "common_start" in grid else pd.NaT
+    primary = robustness.trim_to_analysis(primary) if pd.isna(start) else robustness.trim_from(primary, start)
     holdout_done = Path(holdout_path).exists()
     full = primary
     if holdout_done:

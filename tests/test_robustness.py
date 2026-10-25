@@ -65,10 +65,14 @@ def test_every_run_is_written_to_the_registry(tmp_path):
 def test_registry_counts_distinct_variants_and_reports_trial_variance(tmp_path):
     reg = Registry(tmp_path / "r.json")
     for i, spec in enumerate([Spec(), Spec(threshold=2.0), Spec()]):  # last is a rerun
-        reg.record(spec, {"sharpe_active_daily": 0.01 * i, "sharpe_filtered": 1, "sharpe_always": 1,
-                          "n_obs": 100})
+        reg.record(spec, {"sharpe_filtered_daily": 0.01 * i, "sharpe_active_daily": 5.0 * i,
+                          "sharpe_filtered": 1, "sharpe_always": 1, "n_obs": 100})
     assert reg.n_variants() == 2
-    assert reg.trial_variance() >= 0
+    # latest run of each variant: Spec() -> 0.02, Spec(threshold=2) -> 0.01, from the filtered
+    # Sharpes (the active Sharpes, 10 and 5, play no part)
+    assert reg.trial_variance() == pytest.approx(np.var([0.02, 0.01], ddof=1))
+    reg.record(Spec(threshold=1.5), {"sharpe_active_daily": 1.0})  # an old-format entry is ignored
+    assert reg.trial_variance() == pytest.approx(np.var([0.02, 0.01], ddof=1))
 
 
 def test_analysis_start_is_first_entry_day():
@@ -76,6 +80,35 @@ def test_analysis_start_is_first_entry_day():
     d.loc[(d["strategy"] == "always") & (d["date"] < "2020-02-03"), "n_entries"] = 0
     out = robustness.trim_to_analysis(d)
     assert out["date"].min() == pd.Timestamp("2020-02-03")
+
+
+def test_variant_metrics_records_the_filtered_daily_sharpe():
+    d = _daily(start="2020-01-06", end="2020-12-31", edge=0.001)
+    m = robustness.variant_metrics(d, "COMBINED")
+    f = robustness.returns(d, "filtered", "COMBINED")
+    assert m["sharpe_filtered_daily"] == pytest.approx(f.mean() / f.std(ddof=1))
+    assert m["sharpe_filtered"] == pytest.approx(m["sharpe_filtered_daily"] * np.sqrt(252))
+
+
+def test_sweep_scores_every_spec_on_one_common_start(tmp_path):
+    reg = Registry(tmp_path / "registry.json")
+    starts = {Spec().id: "2018-01-02", Spec(threshold=2.0).id: "2018-03-01"}
+
+    def run_fn(spec):
+        d = _daily(1, start="2018-01-02", end="2018-12-31")
+        late = pd.Timestamp(starts[spec.id])
+        d.loc[(d["strategy"] == "always") & (d["date"] < late), "n_entries"] = 0
+        return d
+
+    table = robustness.run_sweep([Spec(), Spec(threshold=2.0)], run_fn, reg)
+    common = pd.Timestamp("2018-03-01")
+    assert (table["common_start"] == common).all()
+    # the early spec's registry Sharpe is computed from the common start, not its own earlier one
+    d = run_fn(Spec())
+    f = robustness.returns(robustness.trim_from(d, common), "filtered", "COMBINED")
+    assert reg.entries[0]["sharpe_filtered_daily"] == pytest.approx(f.mean() / f.std(ddof=1))
+    assert reg.entries[0]["n_obs"] == len(f)
+    assert reg.entries[0]["n_obs"] == reg.entries[1]["n_obs"]
 
 
 def test_active_series_is_filtered_minus_always():

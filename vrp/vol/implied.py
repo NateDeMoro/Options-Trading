@@ -2,7 +2,9 @@
 
 Open when changing how IV, the forward or the hedge spot are derived from a day's chain.
 Everything prices off the implied forward (so dividends need no estimating); time is calendar
-days / 365 and rates are continuous, matching vrp/data/quality.py.
+days / 365 and rates are continuous, matching vrp/data/quality.py. The 30-day IV interpolates
+total variance in trading-day time (holiday-aware when a calendar is given), so a weekend does not
+count as variance-bearing time.
 """
 import math
 
@@ -12,6 +14,7 @@ from scipy.optimize import brentq
 from scipy.stats import norm
 
 from vrp import config
+from vrp.data.calendar import TradingCalendar
 
 _SIGMA_LO, _SIGMA_HI = 1e-4, 5.0
 _SQRT2 = math.sqrt(2.0)
@@ -108,12 +111,23 @@ def _dividends_between(dividends: pd.Series | None, start: pd.Timestamp, end: pd
     return [((i - start).days / config.DAYS_PER_YEAR, float(a)) for i, a in d.items()]
 
 
-def atm_iv_by_expiry(day: pd.DataFrame, r: float) -> pd.DataFrame:
+def trading_days_after(start, end, calendar: TradingCalendar | None = None) -> int:
+    """Use for the number of trading days in (start, end]; weekdays only without a calendar."""
+    holidays = [] if calendar is None else sorted(
+        np.datetime64(pd.Timestamp(d).date()) for d in calendar.full_closes)
+    s = np.datetime64((pd.Timestamp(start) + pd.Timedelta(days=1)).date())
+    e = np.datetime64((pd.Timestamp(end) + pd.Timedelta(days=1)).date())
+    return int(np.busday_count(s, e, holidays=holidays))
+
+
+def atm_iv_by_expiry(day: pd.DataFrame, r: float, calendar: TradingCalendar | None = None
+                     ) -> pd.DataFrame:
     """Use when you need each expiry's implied forward and ATM IV for one date's chain.
 
     ATM IV interpolates (linear in strike) between the nearest out-of-the-money put below the
     forward and the nearest out-of-the-money call at or above it; NaN if either side is missing.
-    Returns columns expiration, dte, T, forward, atm_iv sorted by dte.
+    Returns columns expiration, dte, T, forward, atm_iv, tdays sorted by dte; tdays counts the
+    trading days after the date through the expiry (see trading_days_after).
     """
     rows = []
     q = usable_quotes(day)
@@ -135,8 +149,9 @@ def atm_iv_by_expiry(day: pd.DataFrame, r: float) -> pd.DataFrame:
                 if np.isfinite(ivp) and np.isfinite(ivc):
                     w = (F - pk["strike"]) / (ck["strike"] - pk["strike"])
                     iv = ivp + w * (ivc - ivp)
-        rows.append({"expiration": exp, "dte": dte, "T": T, "forward": F, "atm_iv": iv})
-    return pd.DataFrame(rows, columns=["expiration", "dte", "T", "forward", "atm_iv"]
+        rows.append({"expiration": exp, "dte": dte, "T": T, "forward": F, "atm_iv": iv,
+                     "tdays": trading_days_after(g["date"].iloc[0], exp, calendar)})
+    return pd.DataFrame(rows, columns=["expiration", "dte", "T", "forward", "atm_iv", "tdays"]
                         ).sort_values("dte").reset_index(drop=True)
 
 
@@ -159,10 +174,13 @@ def snapshot_spot(term: pd.DataFrame, date, r: float, dividends: pd.Series | Non
     return float("nan")
 
 
-def constant_maturity_iv(term: pd.DataFrame, target_days: int = config.IV_TARGET_DAYS) -> float:
+def constant_maturity_iv(term: pd.DataFrame, target_days: int = config.IV_TARGET_DAYS,
+                         target_tdays: int | None = None) -> float:
     """Use when you need constant-maturity ATM IV: linear in total variance between expiries.
 
     Needs one expiry at or below and one at or above target_days (no extrapolation), else NaN.
+    Total variance (IV^2 x calendar-year time) is interpolated linearly in trading-day time when
+    `target_tdays` and the term's `tdays` are given, else in calendar days.
     """
     t = term.dropna(subset=["atm_iv"])
     if t.empty:
@@ -176,12 +194,19 @@ def constant_maturity_iv(term: pd.DataFrame, target_days: int = config.IV_TARGET
     a, b = lo.iloc[-1], hi.iloc[0]
     wa, wb = a["atm_iv"] ** 2 * a["T"], b["atm_iv"] ** 2 * b["T"]
     Tt = target_days / config.DAYS_PER_YEAR
-    w = wa + (wb - wa) * (Tt - a["T"]) / (b["T"] - a["T"])
+    if target_tdays is not None and "tdays" in t:
+        frac = (target_tdays - a["tdays"]) / (b["tdays"] - a["tdays"])
+    else:
+        frac = (Tt - a["T"]) / (b["T"] - a["T"])
+    w = wa + (wb - wa) * frac
     return float(math.sqrt(w / Tt))
 
 
-def iv30_for_day(day: pd.DataFrame, date, r: float, dividends: pd.Series | None = None) -> dict:
+def iv30_for_day(day: pd.DataFrame, date, r: float, dividends: pd.Series | None = None,
+                 calendar: TradingCalendar | None = None) -> dict:
     """Use when you need one date's 30-day ATM IV and 15:45 spot from its chain."""
-    term = atm_iv_by_expiry(day, r)
-    return {"iv30": constant_maturity_iv(term), "spot": snapshot_spot(term, date, r, dividends),
+    term = atm_iv_by_expiry(day, r, calendar)
+    target = trading_days_after(date, pd.Timestamp(date) + pd.Timedelta(days=config.IV_TARGET_DAYS),
+                                calendar)
+    return {"iv30": constant_maturity_iv(term, target_tdays=target), "spot": snapshot_spot(term, date, r, dividends),
             "n_expiries": int(term["atm_iv"].notna().sum())}
