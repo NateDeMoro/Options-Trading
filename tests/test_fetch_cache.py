@@ -84,6 +84,22 @@ def test_prior_day_volume_is_attached(tmp_path):
     assert vol == 40
 
 
+def test_empty_prior_day_eod_records_retryable_failure_and_does_not_cache(tmp_path):
+    c = _client(eod=raw_eod([]))
+    res = _fetch(c, tmp_path)
+    assert res.status == "failed"
+    assert not fetch_options.cache_path(tmp_path, "XLE", DAY).exists()
+    assert "eod" in fetch_options.read_failures(tmp_path, "XLE").iloc[0]["error"]
+    c2 = _client()
+    assert _fetch(c2, tmp_path).status == "fetched"
+
+
+def test_prior_day_eod_max_dte_is_widened_by_calendar_gap(tmp_path):
+    c = _client()
+    _fetch(c, tmp_path)  # Friday 2020-01-03, prior trading day Thursday: gap 1
+    assert c.option_history_eod.call_args.kwargs["max_dte"] == 61
+
+
 def test_retry_gives_up_after_configured_attempts_and_records_failure(tmp_path):
     c = _client()
     c.option_at_time_quote.side_effect = RuntimeError("boom")

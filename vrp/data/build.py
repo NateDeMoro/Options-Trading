@@ -24,11 +24,13 @@ class BuildResult:
 
 
 def build_ticker(ticker: str, start: dt.date, end: dt.date, cal: TradingCalendar, rates,
-                 raw_dir: Path = config.RAW_OPTIONS, chains_dir: Path = config.CHAINS) -> BuildResult:
+                 raw_dir: Path = config.RAW_OPTIONS, chains_dir: Path = config.CHAINS,
+                 include_holdout: bool = False) -> BuildResult:
     """Use when turning cached raw days for one ticker into the flagged canonical chain parquet.
 
     Reads only the on-disk cache (offline). Writes <chains_dir>/<ticker>.parquet and returns the
-    quality summary and the list of trading days with no quotes.
+    quality summary and the list of trading days with no quotes. The summary and coverage list
+    exclude dates >= HOLDOUT_START unless include_holdout (the chain parquet keeps every day).
     """
     frames = []
     for day, raw in fetch_options.load_cached(raw_dir, ticker, start, end, cal):
@@ -41,8 +43,13 @@ def build_ticker(ticker: str, start: dt.date, end: dt.date, cal: TradingCalendar
     chains_dir = Path(chains_dir)
     chains_dir.mkdir(parents=True, exist_ok=True)
     flagged.to_parquet(chains_dir / f"{ticker}.parquet")
-    missing = quality.coverage_check(chain, cal.trading_days(start, end), ticker)
-    return BuildResult(quality.summarize(flagged), missing, ticker)
+    days = cal.trading_days(start, end)
+    report = flagged
+    if not include_holdout:
+        days = [d for d in days if d < config.HOLDOUT_START]
+        report = flagged[pd.to_datetime(flagged["date"]) < pd.Timestamp(config.HOLDOUT_START)]
+    missing = quality.coverage_check(chain, days, ticker)
+    return BuildResult(quality.summarize(report), missing, ticker)
 
 
 def write_reports(result: BuildResult, quality_path: Path = config.QUALITY_REPORT,
@@ -65,6 +72,8 @@ def main(argv=None) -> None:
     ap.add_argument("--start", type=dt.date.fromisoformat, default=config.OPTION_START)
     ap.add_argument("--end", type=dt.date.fromisoformat,
                     default=dt.date.today() - dt.timedelta(days=1))
+    ap.add_argument("--include-holdout", action="store_true",
+                    help="include dates >= HOLDOUT_START in quality_report/coverage_missing")
     ap.add_argument("--workers", type=int, default=config.FETCH_WORKERS)
     args = ap.parse_args(argv)
 
@@ -81,7 +90,8 @@ def main(argv=None) -> None:
         failed = [r for r in results if r.status == "failed"]
         print(f"{ticker}: {len(results)} days, {len(failed)} failed "
               f"(see {fetch_options.failures_path(config.RAW_OPTIONS, ticker)})")
-        write_reports(build_ticker(ticker, args.start, args.end, cal, rates))
+        write_reports(build_ticker(ticker, args.start, args.end, cal, rates,
+                                    include_holdout=args.include_holdout))
 
 
 if __name__ == "__main__":

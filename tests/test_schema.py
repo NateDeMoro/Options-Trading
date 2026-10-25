@@ -43,10 +43,11 @@ def test_volume_is_prior_day_end_of_day_volume():
     assert out.set_index("right")["prev_day_volume"].to_dict() == {"C": 500, "P": 7}
 
 
-def test_contract_missing_from_prior_eod_gets_zero_volume():
+def test_contract_missing_from_prior_eod_gets_nan_volume():
     eod = raw_eod([("2020-01-17", 50.0, "CALL", 500)])
-    out = schema.normalize_thetadata(_raw(), "XLE", DAY, prev_eod=eod)
-    assert out.set_index("right")["prev_day_volume"].to_dict() == {"C": 500, "P": 0}
+    out = schema.normalize_thetadata(_raw(), "XLE", DAY, prev_eod=eod).set_index("right")
+    assert out.loc["C", "prev_day_volume"] == 500
+    assert pd.isna(out.loc["P", "prev_day_volume"])
 
 
 def test_empty_input_gives_empty_canonical_frame():

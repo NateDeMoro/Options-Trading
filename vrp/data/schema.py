@@ -23,7 +23,8 @@ def attach_prev_volume(quotes: pd.DataFrame, prev_eod: pd.DataFrame) -> pd.DataF
     """Use when merging the previous trading day's end-of-day volume onto day t quotes.
 
     Day t's own end-of-day report is generated at 17:15, after the 15:45 decision, so only the
-    prior day's volume is usable. Contracts absent from the prior report get zero.
+    prior day's volume is usable. Contracts absent from a non-empty prior report get NaN (not zero), so a vendor gap is not
+    read as zero volume; the stale flag treats NaN as not stale.
     """
     eod = prev_eod[_CONTRACT + ["volume"]].copy()
     eod["right"] = _norm_right(eod["right"])
@@ -36,7 +37,6 @@ def attach_prev_volume(quotes: pd.DataFrame, prev_eod: pd.DataFrame) -> pd.DataF
         eod.rename(columns={"right": "_right", "expiration": "_exp", "volume": "prev_day_volume"}),
         on=["_exp", "strike", "_right"], how="left",
     )
-    merged["prev_day_volume"] = merged["prev_day_volume"].fillna(0)
     return merged.drop(columns=["_right", "_exp"])
 
 

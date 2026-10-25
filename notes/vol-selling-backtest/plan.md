@@ -143,6 +143,8 @@ No open PRs. Phases are strictly sequential: each depends on the previous phase'
 - Hedge frequency: daily as main, weekly as a robustness check.
 - Underlying source: recommend yfinance OHLC plus its dividend and split series; Stooq as a fallback if yfinance is unreliable.
 - Random baseline: 1,000 seeded draws matched to the filter's per-ticker entry rate.
+- Prior-day volume gaps (settled during phase 1 gate): if the prior-day EOD report is empty, the day is recorded as a retryable failure and not cached; contracts missing from a non-empty report get NaN `prev_day_volume` (not 0), and the stale flag treats NaN as not stale. The prior-day EOD request widens `max_dte` by the calendar gap between the two dates; the local 0-60 DTE filter remains the guard.
+- Holdout in phase 1 (settled during phase 1 gate): downloads still run through yesterday and the chain parquet keeps every day, but `quality_report.csv` and `coverage_missing.csv` exclude dates on or after `HOLDOUT_START` unless `--include-holdout` is passed.
 - Parity-outlier tolerance (settled during phase 1 on real XLE data, where the plan's bare pair-width rule flagged about 34% of quotes): flag a strike only when its implied-forward deviation from the expiry median exceeds max(3 x the pair's bid/ask width, 1% of the forward). Both numbers are parameters in `vrp/config.py` (`PARITY_WIDTH_MULT`, `PARITY_FORWARD_FLOOR`).
 
 ## Manual steps (human)

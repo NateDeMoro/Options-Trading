@@ -161,3 +161,8 @@ def test_parity_forward_floor_binds_when_larger_than_width_multiple():
     outside = parity_chain(half_spread=0.025, offsets={52.0: 0.6})   # dev 0.6 > 0.5
     assert not _flag(inside)["flag_parity"].any()
     assert _flag(outside)[lambda d: d.strike == 52.0]["flag_parity"].all()
+
+
+def test_stale_not_flagged_when_prior_day_volume_is_nan():
+    out = _flag(_stale_history([float("nan")] * 6))
+    assert not out["flag_stale"].any()

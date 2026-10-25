@@ -123,15 +123,18 @@ def fetch_day(client, ticker: str, day: dt.date, cal: TradingCalendar, cache_dir
     except Exception as e:  # noqa: BLE001
         _record_failure(cache_dir, ticker, day, str(e))
         return FetchResult(day, "failed", str(e))
+    # Widened by the calendar gap: contracts at MAX_DTE today are further out on the prior day.
+    # The local 0..MAX_DTE filter below stays the guard on what is kept.
     try:
         eod = _with_retries(lambda: client.option_history_eod(
             start_date=prev, end_date=prev, symbol=ticker, expiration="*",
-            max_dte=config.MAX_DTE), retries, backoff, sleep)
-    except NoDataFoundError:
-        eod = pd.DataFrame(columns=["expiration", "strike", "right", "volume"])
-    except Exception as e:  # noqa: BLE001
+            max_dte=config.MAX_DTE + (day - prev).days), retries, backoff, sleep)
+    except Exception as e:  # noqa: BLE001 - incl. NoDataFoundError: no prior volume, retry later
         _record_failure(cache_dir, ticker, day, f"eod: {e}")
         return FetchResult(day, "failed", f"eod: {e}")
+    if eod.empty:
+        _record_failure(cache_dir, ticker, day, "eod: empty prior-day report")
+        return FetchResult(day, "failed", "eod: empty prior-day report")
     quotes = quotes.copy()
     dte = (pd.to_datetime(quotes["expiration"]) - pd.Timestamp(day)).dt.days
     quotes = quotes[(dte >= 0) & (dte <= config.MAX_DTE)]
