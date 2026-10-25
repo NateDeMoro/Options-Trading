@@ -70,7 +70,7 @@ def implied_forward(expiry_quotes: pd.DataFrame, r: float, T: float, n_strikes: 
     The money strikes are those with the smallest |call - put| mid; the forward is the median of
     K + (C - P) / discount over them. NaN when no strike has both legs.
     """
-    q = expiry_quotes
+    q = expiry_quotes.drop_duplicates(["strike", "right"])
     c = q[q["right"] == "C"].set_index("strike")["mid"]
     p = q[q["right"] == "P"].set_index("strike")["mid"]
     both = c.index.intersection(p.index)
@@ -92,7 +92,10 @@ def spot_from_forward(forward: float, r: float, T: float, dividends=()) -> float
 
 
 def _dividends_between(dividends: pd.Series | None, start: pd.Timestamp, end: pd.Timestamp):
-    """Ex-dates in (start, end]; the ex-date morning is already past at the 15:45 snapshot."""
+    """Use when listing dividends to add back to spot: ex-dates in (start, end].
+
+    The ex-date morning is already past at the 15:45 snapshot.
+    """
     if dividends is None or len(dividends) == 0:
         return []
     d = dividends[(dividends.index > start) & (dividends.index <= end)]

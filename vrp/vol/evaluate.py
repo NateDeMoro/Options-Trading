@@ -26,7 +26,9 @@ def qlike(realized, forecast) -> float:
 
     Under-forecasts (f < r) are penalized more than equal-sized over-forecasts.
     """
-    ratio = np.asarray(realized, dtype=float) ** 2 / np.asarray(forecast, dtype=float) ** 2
+    floor = config.HAR_VOL_FLOOR
+    ratio = (np.maximum(np.asarray(realized, dtype=float), floor) ** 2
+             / np.maximum(np.asarray(forecast, dtype=float), floor) ** 2)
     return float(np.mean(ratio - np.log(ratio) - 1))
 
 

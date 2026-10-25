@@ -1,9 +1,9 @@
 import numpy as np
 import pandas as pd
 
+from tests.synthetic import gbm_ohlc
 from vrp import config
 from vrp.vol import walkforward
-from tests.synthetic import gbm_ohlc
 
 H = 21
 OHLC = gbm_ohlc(1400, vol=0.2, seed=3)

@@ -2,8 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from vrp.vol import har
 from tests.synthetic import gbm_ohlc
+from vrp.vol import har
 
 
 def test_fit_recovers_known_coefficients():

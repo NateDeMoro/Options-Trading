@@ -4,8 +4,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from vrp.vol import implied, surface
 from tests.synthetic import bs_chain
+from vrp.vol import implied, surface
 
 DATE = "2020-03-02"
 STRIKES = np.arange(80, 121, 2.5)
@@ -106,3 +106,10 @@ def test_surface_grid_on_flat_iv_is_flat():
     assert grid.index.tolist() == [14, 30, 45]
     assert np.nanmax(np.abs(grid.to_numpy() - 0.22)) < 1e-4
     assert grid.notna().all(axis=None)
+
+
+def test_implied_forward_ignores_duplicate_quotes():
+    day = bs_chain(DATE, 100.0, 0.2, [30], STRIKES, r=0.04)
+    T = 30 / 365
+    base = implied.implied_forward(day, 0.04, T)
+    assert implied.implied_forward(pd.concat([day, day]), 0.04, T) == pytest.approx(base)

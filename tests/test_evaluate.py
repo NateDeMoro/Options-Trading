@@ -54,3 +54,7 @@ def test_missing_model_is_skipped():
     df = pd.DataFrame({"date": dates, "ticker": "SPY", "realized": real, "har": real,
                        "rv21": real, "iv30": np.nan})
     assert set(evaluate.evaluate_forecasts(df)["model"]) == {"har", "rv21"}
+
+
+def test_qlike_finite_when_realized_is_zero():
+    assert np.isfinite(evaluate.qlike([0.0, 0.2], [0.2, 0.2]))

@@ -2,9 +2,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tests.synthetic import bs_chain, gbm_ohlc
 from vrp import config
 from vrp.vol import build, implied, walkforward
-from tests.synthetic import bs_chain, gbm_ohlc
 
 H = config.HAR_HORIZON
 OHLC = gbm_ohlc(1400, vol=0.18, seed=11)

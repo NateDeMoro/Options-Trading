@@ -15,6 +15,7 @@ from vrp.vol import har, realized
 
 @dataclass
 class WalkForwardResult:
+    """Use when you need the walk-forward forecasts together with the per-refit fit log."""
     forecasts: pd.DataFrame  # index: decision date; har_forecast, error_band, realized_fwd, rv_trailing
     fits: pd.DataFrame  # one row per refit: refit_date, n_train, last_target_end, sigma2
 

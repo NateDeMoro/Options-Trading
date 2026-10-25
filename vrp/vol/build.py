@@ -47,6 +47,7 @@ def run(tickers=config.TICKERS, holdout=config.HOLDOUT_START, chains_dir=config.
     for t in tickers:
         ohlc = pd.read_parquet(Path(underlying_dir) / f"{t}.parquet")
         ohlc.index = pd.to_datetime(ohlc.index)
+        ohlc = ohlc[ohlc.index < pd.Timestamp(holdout)]  # dividends must not reach past the lock
         fc = build_forecasts(ohlc, holdout)
         fc.index.name = "date"
         fc_frames.append(fc.reset_index().assign(ticker=t))

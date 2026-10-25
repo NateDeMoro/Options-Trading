@@ -39,6 +39,7 @@ def har_target(close: pd.Series, h: int = config.HAR_HORIZON,
 
 @dataclass
 class HarModel:
+    """Use when you need the fitted HAR coefficients and residual variance."""
     intercept: float
     coefs: np.ndarray
     sigma2: float  # residual variance of the log model

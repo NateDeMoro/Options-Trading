@@ -3,7 +3,6 @@
 Open when changing the signal definitions or the sell rule. Missing inputs give no trade.
 Pre-registered primary signal: band_z at threshold k = 1.
 """
-import numpy as np
 import pandas as pd
 
 from vrp import config
