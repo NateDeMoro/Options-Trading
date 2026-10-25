@@ -336,6 +336,7 @@ class Engine:
         return fills
 
     def _open(self, ticker, t, chain, st: _DayState, r: float, action=None):
+        """Use to open the day's straddle, or record why none was opened (action = corporate-action date)."""
         p, costs = self.p, self.p.costs
         sel, reason = select_straddle(chain, st.term, p.target_dte, p.min_dte, p.max_dte)
         if sel is None:

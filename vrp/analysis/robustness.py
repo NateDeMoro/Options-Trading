@@ -11,6 +11,7 @@ until the holdout has been run.
 """
 import hashlib
 import json
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -96,6 +97,10 @@ class Registry:
         (latest run each); entries without that field are ignored."""
         latest = {e["id"]: e["sharpe_filtered_daily"] for e in self.entries
                   if "sharpe_filtered_daily" in e}
+        stale = {e["id"] for e in self.entries} - set(latest)
+        if stale:
+            warnings.warn(f"{len(stale)} registry variants lack sharpe_filtered_daily (old runs); "
+                          "the deflated-Sharpe trial variance ignores them - re-run the grid")
         v = [x for x in latest.values() if x is not None and np.isfinite(x)]
         return float(np.var(v, ddof=1)) if len(v) > 1 else 0.0
 
