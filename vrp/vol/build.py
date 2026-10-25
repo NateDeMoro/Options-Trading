@@ -20,13 +20,23 @@ def rate_series(rates: pd.DataFrame) -> pd.Series:
     return r.sort_index()
 
 
+def load_rates(path) -> pd.Series:
+    """Use when reading the phase 1 rate file; raises if it is missing."""
+    if not Path(path).exists():
+        raise FileNotFoundError(f"rates file {path} not found; run phase 1 to fetch the T-bill rate")
+    return rate_series(pd.read_parquet(path))
+
+
 def build_iv30(chain: pd.DataFrame, rates: pd.Series, dividends: pd.Series | None = None
                ) -> pd.DataFrame:
     """Use when turning one ticker's flagged chain into daily 30-day ATM IV and the 15:45 spot."""
     rows = []
     for date, day in chain.groupby("date"):
-        r = rates.reindex([date], method="ffill").iloc[0] if len(rates) else 0.0
-        r = 0.0 if pd.isna(r) else float(r)
+        r = rates.reindex([date], method="ffill").iloc[0] if len(rates) else float("nan")
+        if pd.isna(r):
+            raise ValueError(f"no risk-free rate on or before {pd.Timestamp(date).date()}; "
+                             "run phase 1 (fetch_rates) so the rates file covers the chain dates")
+        r = float(r)
         rows.append({"date": date, **implied.iv30_for_day(day, date, r, dividends)})
     return pd.DataFrame(rows, columns=["date", "iv30", "spot", "n_expiries"])
 
@@ -42,7 +52,7 @@ def run(tickers=config.TICKERS, holdout=config.HOLDOUT_START, chains_dir=config.
         forecasts_path=config.FORECASTS, iv30_path=config.IV30,
         eval_path=config.FORECAST_EVAL) -> pd.DataFrame:
     """Use when running phase 2 end to end from the on-disk phase 1 outputs; returns the eval table."""
-    rates = rate_series(pd.read_parquet(rates_path)) if Path(rates_path).exists() else pd.Series(dtype=float)
+    rates = None  # loaded on the first chain; a missing file is an error only when IV needs it
     fc_frames, iv_frames = [], []
     for t in tickers:
         ohlc = pd.read_parquet(Path(underlying_dir) / f"{t}.parquet")
@@ -53,6 +63,8 @@ def run(tickers=config.TICKERS, holdout=config.HOLDOUT_START, chains_dir=config.
         fc_frames.append(fc.reset_index().assign(ticker=t))
         chain_path = Path(chains_dir) / f"{t}.parquet"
         if chain_path.exists():
+            if rates is None:
+                rates = load_rates(rates_path)
             chain = pd.read_parquet(chain_path, filters=[("date", "<", pd.Timestamp(holdout))])
             divs = ohlc["dividends"][ohlc["dividends"] > 0] if "dividends" in ohlc else None
             iv_frames.append(build_iv30(chain, rates, divs).assign(ticker=t))

@@ -209,3 +209,5 @@ Unit, phase 4:
 - `tests/test_robustness.py`: every run is written to the variant registry; crisis windows slice the correct dates and holdout windows are withheld before the holdout run; the holdout evaluation refuses to run if the registry shows changes after freezing.
 
 Coverage gap: no test exercises real ThetaData quirks beyond one live day per phase; real-data checks rely on the quality report and manual steps.
+- Premium-adjusted signal gaps (settled during phase 2 gate): `premium_z` computes its trailing spread median on the trading calendar (each ticker's series reindexed to `TradingCalendar` days, so a missing day is an empty slot rather than a skipped row) and needs at least `PREMIUM_MIN_FRAC` (0.8) of the window filled, else NaN. One gap no longer blanks the next 252 rows; sparse history still gives NaN.
+- Missing rates (settled during phase 2 gate): phase 2 raises a clear error when the rates file is missing or a needed rate is NaN (including dates before the first observation) instead of falling back to r = 0.

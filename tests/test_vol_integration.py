@@ -64,3 +64,27 @@ def test_build_run_writes_outputs_before_holdout_only(tmp_path):
     assert np.allclose(iv["spot"], OHLC.loc[iv["date"], "close"].to_numpy(), atol=1e-6)
     assert set(table["model"]) == {"har", "rv21", "iv30"}
     assert pd.read_csv(tmp_path / "eval.csv").shape[0] == 3
+
+
+def test_missing_rates_file_raises(tmp_path):
+    und = tmp_path / "und"
+    und.mkdir()
+    OHLC.assign(dividends=0.0, splits=0.0, close_traded=OHLC["close"]).to_parquet(und / "SPY.parquet")
+    (tmp_path / "chains").mkdir()
+    d = OHLC.index[1100]
+    bs_chain(d, OHLC.loc[d, "close"], 0.2, [21, 45], np.arange(60, 141, 2.5), r=0.01,
+             ticker="SPY").to_parquet(tmp_path / "chains" / "SPY.parquet")
+    with pytest.raises(FileNotFoundError, match="rates file"):
+        build.run(["SPY"], chains_dir=tmp_path / "chains", underlying_dir=und,
+                  rates_path=tmp_path / "nope.parquet", forecasts_path=tmp_path / "fc.parquet",
+                  iv30_path=tmp_path / "iv.parquet", eval_path=tmp_path / "eval.csv")
+
+
+def test_rate_before_first_observation_raises():
+    d = OHLC.index[1100]
+    chain = bs_chain(d, 100.0, 0.2, [21, 45], np.arange(80, 121, 2.5), r=0.01)
+    late = pd.Series([0.01], index=[d + pd.Timedelta(days=5)])
+    with pytest.raises(ValueError, match="no risk-free rate"):
+        build.build_iv30(chain, late)
+    with pytest.raises(ValueError, match="no risk-free rate"):
+        build.build_iv30(chain, pd.Series(dtype=float))

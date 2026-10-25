@@ -51,6 +51,7 @@ HAR_VOL_FLOOR = 0.01  # annualized vol floor before taking logs (zero-variance d
 BAND_WINDOW = 252  # trailing out-of-sample errors used for the forecast-error band
 BAND_MIN_ERRORS = 126  # fewer errors than this and the band is missing
 PREMIUM_WINDOW = 252  # trailing window for the spread median in the premium-adjusted z-score
+PREMIUM_MIN_FRAC = 0.8  # share of the window that must hold a spread, else premium_z is NaN
 MZ_LAGS = 21  # Newey-West lag for Mincer-Zarnowitz standard errors
 FORECASTS = PROCESSED / "forecasts.parquet"
 IV30 = PROCESSED / "iv30.parquet"
