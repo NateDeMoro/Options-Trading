@@ -26,6 +26,9 @@ def compute_signals(df: pd.DataFrame, window: int = config.PREMIUM_WINDOW,
     `calendar` defaults to weekdays only; pass the holiday-aware TradingCalendar in production.
     """
     out = df.sort_values(["ticker", "date"]).reset_index(drop=True).copy()
+    out["date"] = pd.DatetimeIndex(out["date"]).tz_localize(None).normalize()
+    if out.duplicated(["ticker", "date"]).any():
+        raise ValueError("compute_signals needs one row per (ticker, date)")
     out["spread"] = out["iv"] - out["forecast"]
     out["ratio"] = out["iv"] / out["forecast"]
     band = out["band"].where(out["band"] > 0)

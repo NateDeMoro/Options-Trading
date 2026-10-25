@@ -64,3 +64,11 @@ def test_window_below_min_coverage_is_nan():
     gap_rows = s[(s["date"] > f["date"].iloc[9]) & (s["date"] <= f["date"].iloc[9] + pd.offsets.BDay(7))]
     assert gap_rows["premium_z"].isna().any()
     assert s["premium_z"].iloc[-1] == pytest.approx(0.0)
+
+
+def test_tz_aware_dates_work_and_duplicates_raise():
+    f = frame([0.22] * 20, [0.20] * 20, [0.04] * 20)
+    f["date"] = f["date"].dt.tz_localize("UTC")
+    assert signal.compute_signals(f, window=5)["premium_z"].notna().any()
+    with pytest.raises(ValueError, match="one row per"):
+        signal.compute_signals(pd.concat([f, f]), window=5)
