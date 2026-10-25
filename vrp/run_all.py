@@ -1,6 +1,6 @@
 """Run phases 1 to 4 end to end from cache, and the analysis stage on its own.
 
-Run: uv run python -m vrp.run_all [--from-stage data|vol|backtest|analysis] [--n-random 1000]
+Run: uv run python -m vrp.run_all [--from-stage data|vol|analysis] [--n-random 1000]
      [--freeze] [--run-holdout]
 Open when changing the pipeline order, the analysis tables/figures written, or the freeze and
 holdout steps. Data downloads need the reader's own ThetaData key (phase 1); everything after
@@ -27,6 +27,7 @@ REGISTRY = config.RESULTS / "registry.json"
 FREEZE = config.RESULTS / "freeze.json"
 HOLDOUT_RESULT = config.RESULTS / "holdout.json"
 SWEEP_DIR = config.RESULTS / "sweep"
+VOL_PATHS = ("chains_dir", "underlying_dir", "rates_path")  # shared by the vol rebuild and the backtest
 FAR_FUTURE = pd.Timestamp("2100-01-01")  # opens the dated view for the holdout run only
 
 
@@ -148,24 +149,27 @@ def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch
     return run_fn
 
 
-def make_holdout_runner(tickers):
+def make_holdout_runner(tickers, inputs_dir=None, **paths):
     """Use for the one holdout run: rebuild forecasts and IV past the holdout, then backtest.
 
     Phase 2 outputs are pre-holdout only, so this extends them into a separate directory; the
-    walk-forward fits are expanding, so forecasts before the holdout are unchanged.
+    walk-forward fits are expanding, so forecasts before the holdout are unchanged (tested in
+    tests/test_analysis_integration.py). `paths` (chains_dir, underlying_dir, rates_path) override
+    the data locations for both the vol rebuild and the backtest; tests use them.
     """
     from vrp.vol import build as vol_build
 
-    d = config.RESULTS / "holdout_inputs"
+    d = Path(inputs_dir) if inputs_dir else config.RESULTS / "holdout_inputs"
     fpath, ipath = d / "forecasts.parquet", d / "iv30.parquet"
 
     def run_fn(spec: Spec, n_random: int = 0) -> pd.DataFrame:
         if not fpath.exists():
             d.mkdir(parents=True, exist_ok=True)
             vol_build.run(tickers, holdout=FAR_FUTURE, forecasts_path=fpath, iv30_path=ipath,
-                          eval_path=d / "forecast_eval.csv")
+                          eval_path=d / "forecast_eval.csv",
+                          **{k: v for k, v in paths.items() if k in VOL_PATHS})
         return make_runner(tickers, holdout=FAR_FUTURE, tag="holdout", forecasts_path=fpath,
-                           iv30_path=ipath)(spec, 0)
+                           iv30_path=ipath, **paths)(spec, 0)
 
     return run_fn
 

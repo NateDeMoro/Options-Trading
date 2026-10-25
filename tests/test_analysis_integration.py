@@ -128,3 +128,42 @@ def test_make_runner_drives_the_backtest_on_synthetic_inputs(tmp_path):
     assert (tmp_path / "scratch" / "pre" / "daily.parquet").exists()
     prim = run_all._primary_rows(daily, Spec(cost_level="zero", fill="mid"))
     assert set(prim["strategy"]) == {"always", "filtered", "random"}
+
+
+def test_holdout_vol_rebuild_leaves_pre_holdout_forecasts_and_iv_unchanged(tmp_path, monkeypatch):
+    from tests.synthetic import bs_chain, gbm_ohlc
+    from vrp.vol import build as vol_build
+
+    ohlc = gbm_ohlc(1400, vol=0.18, seed=11)
+    holdout = ohlc.index[1300]
+    und, chains = tmp_path / "und", tmp_path / "chains"
+    und.mkdir()
+    chains.mkdir()
+    ohlc.assign(dividends=0.0, splits=0.0, close_traded=ohlc["close"]).to_parquet(und / "SPY.parquet")
+    pd.DataFrame({"dtb3": 1.0, "rate": 0.01}, index=ohlc.index).to_parquet(tmp_path / "rates.parquet")
+    dates = list(ohlc.index[1100:1110]) + list(ohlc.index[1295:1305])  # straddles the holdout
+    pd.concat([bs_chain(d, ohlc.loc[d, "close"], 0.2, [21, 45], np.arange(60, 141, 2.5), r=0.01,
+                        ticker="SPY") for d in dates]).to_parquet(chains / "SPY.parquet")
+    paths = dict(chains_dir=chains, underlying_dir=und, rates_path=tmp_path / "rates.parquet")
+    vol_build.run(["SPY"], holdout=holdout, forecasts_path=tmp_path / "fc.parquet",
+                  iv30_path=tmp_path / "iv.parquet", eval_path=tmp_path / "eval.csv", **paths)
+
+    seen = {}
+    monkeypatch.setattr(run_all, "make_runner",
+                        lambda tickers, **kw: seen.update(kw) or (lambda spec, n=0: pd.DataFrame()))
+    run_all.make_holdout_runner(["SPY"], inputs_dir=tmp_path / "hin", **paths)(Spec(), 0)
+    assert seen["holdout"] == run_all.FAR_FUTURE and seen["tag"] == "holdout"
+
+    pre_fc, pre_iv = pd.read_parquet(tmp_path / "fc.parquet"), pd.read_parquet(tmp_path / "iv.parquet")
+    new_fc = pd.read_parquet(tmp_path / "hin" / "forecasts.parquet")
+    new_iv = pd.read_parquet(tmp_path / "hin" / "iv30.parquet")
+    assert len(new_fc) > len(pre_fc) and new_fc["date"].max() > holdout  # it really extends past it
+    assert new_iv["date"].max() > holdout and pre_iv["date"].max() < holdout
+    cut = new_fc[new_fc["date"] < holdout].reset_index(drop=True)
+    cols = ["date", "ticker", "har_forecast", "error_band", "rv_trailing"]  # every column the signal reads
+    pd.testing.assert_frame_equal(cut[cols], pre_fc[cols].reset_index(drop=True), check_exact=True)
+    both = cut.merge(pre_fc, on=["date", "ticker"], suffixes=("", "_pre"))
+    known = both["realized_fwd_pre"].notna()  # outcome column: only its unknown tail may be filled in
+    assert (both.loc[known, "realized_fwd"] == both.loc[known, "realized_fwd_pre"]).all()
+    pd.testing.assert_frame_equal(new_iv[new_iv["date"] < holdout].reset_index(drop=True),
+                                  pre_iv.reset_index(drop=True), check_exact=True)
