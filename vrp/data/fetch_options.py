@@ -1,0 +1,157 @@
+"""ThetaData option downloads: one 15:45 snapshot per ticker per day, cached on disk.
+
+Open when changing what is downloaded, retry/cache behaviour, or the local filters. All vendor
+calls for options live here.
+"""
+import datetime as dt
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+import pandas as pd
+from thetadata.errors import NoDataFoundError
+
+from vrp import config
+from vrp.data.calendar import TradingCalendar
+from vrp.data.schema import attach_prev_volume
+
+
+@dataclass
+class FetchResult:
+    day: dt.date
+    status: str  # cached | fetched | empty | failed
+    error: str = ""
+
+
+def cache_path(cache_dir: Path, ticker: str, day: dt.date) -> Path:
+    return Path(cache_dir) / ticker / f"{day.year}" / f"{day.isoformat()}.parquet"
+
+
+def failures_path(cache_dir: Path, ticker: str) -> Path:
+    return Path(cache_dir) / ticker / "failures.csv"
+
+
+def read_failures(cache_dir: Path, ticker: str) -> pd.DataFrame:
+    p = failures_path(cache_dir, ticker)
+    if not p.exists():
+        return pd.DataFrame(columns=["day", "error"])
+    return pd.read_csv(p)
+
+
+def _record_failure(cache_dir: Path, ticker: str, day: dt.date, error: str) -> None:
+    p = failures_path(cache_dir, ticker)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    new = pd.DataFrame([{"day": day.isoformat(), "error": error}])
+    old = read_failures(cache_dir, ticker)
+    pd.concat([old[old["day"] != day.isoformat()], new]).to_csv(p, index=False)
+
+
+def moneyness_filter(df: pd.DataFrame, window: float = config.MONEYNESS_WINDOW) -> pd.DataFrame:
+    """Use when trimming a raw chain to strikes near the money without an underlying price.
+
+    Per expiry, the forward proxy is the strike where call and put mids are closest; keep strikes
+    within +/- window of it. Expiries with no call-put pair are dropped. (The vendor strike_range
+    filter is unreliable on old data, so this runs locally.)
+    """
+    if df.empty:
+        return df
+    d = df.assign(_mid=(df["bid"] + df["ask"]) / 2, _r=df["right"].astype(str).str.upper().str[0])
+    piv = d.pivot_table(index=["expiration", "strike"], columns="_r", values="_mid", aggfunc="first")
+    if not {"C", "P"} <= set(piv.columns):
+        return df.iloc[0:0]
+    piv = piv.dropna(subset=["C", "P"])
+    if piv.empty:
+        return df.iloc[0:0]
+    piv["gap"] = (piv["C"] - piv["P"]).abs()
+    fwd = piv.reset_index().sort_values("gap").groupby("expiration")["strike"].first()
+    f = d["expiration"].map(fwd)
+    keep = ((d["strike"] >= f * (1 - window)) & (d["strike"] <= f * (1 + window))).fillna(False)
+    return df[keep.to_numpy()]
+
+
+def _with_retries(fn, retries: int, backoff: float, sleep):
+    last = None
+    for attempt in range(retries):
+        try:
+            return fn()
+        except NoDataFoundError:
+            raise
+        except Exception as e:  # noqa: BLE001 - vendor/network errors are retried then recorded
+            last = e
+            if attempt < retries - 1:
+                sleep(backoff * (2 ** attempt))
+    raise last
+
+
+def _write_atomic(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{id(df)}.tmp")
+    df.to_parquet(tmp)
+    tmp.replace(path)
+
+
+def fetch_day(client, ticker: str, day: dt.date, cal: TradingCalendar, cache_dir: Path = config.RAW_OPTIONS,
+              retries: int = config.FETCH_RETRIES, backoff: float = config.FETCH_BACKOFF_SECONDS,
+              sleep=time.sleep) -> FetchResult:
+    """Use when you need one ticker-day of raw quotes on disk; skips if cached.
+
+    One option_at_time_quote call (expiration="*", one-day range, minute-boundary time) plus one
+    option_history_eod call for the previous trading day's volume only. The cached frame is the
+    locally filtered quotes with a prev_day_volume column.
+    """
+    path = cache_path(cache_dir, ticker, day)
+    if path.exists():
+        return FetchResult(day, "cached")
+    snap = cal.snapshot_time(day).strftime("%H:%M:%S")
+    prev = cal.previous_trading_day(day)
+    try:
+        quotes = _with_retries(lambda: client.option_at_time_quote(
+            symbol=ticker, start_date=day, end_date=day, time_of_day=snap, expiration="*",
+            max_dte=config.MAX_DTE), retries, backoff, sleep)
+    except NoDataFoundError:
+        _write_atomic(pd.DataFrame(), path)
+        return FetchResult(day, "empty")
+    except Exception as e:  # noqa: BLE001
+        _record_failure(cache_dir, ticker, day, str(e))
+        return FetchResult(day, "failed", str(e))
+    try:
+        eod = _with_retries(lambda: client.option_history_eod(
+            start_date=prev, end_date=prev, symbol=ticker, expiration="*",
+            max_dte=config.MAX_DTE), retries, backoff, sleep)
+    except NoDataFoundError:
+        eod = pd.DataFrame(columns=["expiration", "strike", "right", "volume"])
+    except Exception as e:  # noqa: BLE001
+        _record_failure(cache_dir, ticker, day, f"eod: {e}")
+        return FetchResult(day, "failed", f"eod: {e}")
+    quotes = quotes.copy()
+    dte = (pd.to_datetime(quotes["expiration"]) - pd.Timestamp(day)).dt.days
+    quotes = quotes[(dte >= 0) & (dte <= config.MAX_DTE)]
+    quotes = moneyness_filter(quotes)
+    quotes = attach_prev_volume(quotes, eod)
+    _write_atomic(quotes.reset_index(drop=True), path)
+    return FetchResult(day, "fetched" if len(quotes) else "empty")
+
+
+def fetch_range(client, ticker: str, start: dt.date, end: dt.date, cal: TradingCalendar,
+                cache_dir: Path = config.RAW_OPTIONS, workers: int = config.FETCH_WORKERS,
+                retries: int = config.FETCH_RETRIES, backoff: float = config.FETCH_BACKOFF_SECONDS,
+                ) -> list:
+    """Use when downloading a date range; resumable (cached days are skipped), concurrent."""
+    days = cal.trading_days(start, end)
+
+    def one(d):
+        return fetch_day(client, ticker, d, cal, cache_dir, retries, backoff)
+
+    if workers <= 1:
+        return [one(d) for d in days]
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        return list(ex.map(one, days))
+
+
+def load_cached(cache_dir: Path, ticker: str, start: dt.date, end: dt.date, cal: TradingCalendar):
+    """Use when reading cached raw days back as (day, frame) pairs, skipping missing days."""
+    for d in cal.trading_days(start, end):
+        p = cache_path(cache_dir, ticker, d)
+        if p.exists():
+            yield d, pd.read_parquet(p)
