@@ -1,0 +1,178 @@
+"""Black-Scholes pricing, implied vol, implied forward, 15:45 spot and constant-maturity ATM IV.
+
+Open when changing how IV, the forward or the hedge spot are derived from a day's chain.
+Everything prices off the implied forward (so dividends need no estimating); time is calendar
+days / 365 and rates are continuous, matching vrp/data/quality.py.
+"""
+import math
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import brentq
+from scipy.stats import norm
+
+from vrp import config
+
+_SIGMA_LO, _SIGMA_HI = 1e-4, 5.0
+
+
+def bs_price(F: float, K: float, T: float, sigma: float, r: float, right: str) -> float:
+    """Use when pricing a European option on forward F with discounting at continuous rate r."""
+    disc = math.exp(-r * T)
+    if T <= 0 or sigma <= 0:
+        intrinsic = max(F - K, 0.0) if right == "C" else max(K - F, 0.0)
+        return disc * intrinsic
+    sd = sigma * math.sqrt(T)
+    d1 = (math.log(F / K) + 0.5 * sd * sd) / sd
+    d2 = d1 - sd
+    if right == "C":
+        return disc * (F * norm.cdf(d1) - K * norm.cdf(d2))
+    return disc * (K * norm.cdf(-d2) - F * norm.cdf(-d1))
+
+
+def bs_vega(F: float, K: float, T: float, sigma: float, r: float) -> float:
+    """Use when you need price sensitivity to vol (same for calls and puts)."""
+    sd = sigma * math.sqrt(T)
+    d1 = (math.log(F / K) + 0.5 * sd * sd) / sd
+    return math.exp(-r * T) * F * norm.pdf(d1) * math.sqrt(T)
+
+
+def implied_vol(price: float, F: float, K: float, T: float, r: float, right: str) -> float:
+    """Use when inverting a price to vol; NaN if below intrinsic, above the bound or T <= 0."""
+    if not (T > 0 and price > 0 and F > 0 and K > 0):
+        return float("nan")
+    disc = math.exp(-r * T)
+    intrinsic = disc * (max(F - K, 0.0) if right == "C" else max(K - F, 0.0))
+    upper = disc * (F if right == "C" else K)
+    if price <= intrinsic + 1e-12 or price >= upper:
+        return float("nan")
+
+    def f(s):
+        return bs_price(F, K, T, s, r, right) - price
+
+    if f(_SIGMA_LO) > 0 or f(_SIGMA_HI) < 0:
+        return float("nan")
+    return brentq(f, _SIGMA_LO, _SIGMA_HI, xtol=1e-10)
+
+
+def usable_quotes(chain: pd.DataFrame) -> pd.DataFrame:
+    """Use when dropping quotes that cannot be priced: flagged, non-positive bid or crossed."""
+    ok = (chain["bid"] > 0) & (chain["ask"] >= chain["bid"])
+    if "flag_any" in chain.columns:
+        ok &= ~chain["flag_any"].astype(bool)
+    return chain[ok]
+
+
+def implied_forward(expiry_quotes: pd.DataFrame, r: float, T: float, n_strikes: int = 3
+                    ) -> float:
+    """Use when you need an expiry's forward from put-call parity at the strikes nearest the money.
+
+    The money strikes are those with the smallest |call - put| mid; the forward is the median of
+    K + (C - P) / discount over them. NaN when no strike has both legs.
+    """
+    q = expiry_quotes
+    c = q[q["right"] == "C"].set_index("strike")["mid"]
+    p = q[q["right"] == "P"].set_index("strike")["mid"]
+    both = c.index.intersection(p.index)
+    if len(both) == 0:
+        return float("nan")
+    diff = c[both] - p[both]
+    near = diff.abs().nsmallest(n_strikes).index
+    disc = math.exp(-r * T)
+    return float(np.median([k + diff[k] / disc for k in near]))
+
+
+def spot_from_forward(forward: float, r: float, T: float, dividends=()) -> float:
+    """Use when backing the spot out of a forward: S = F*exp(-rT) + PV(dividends before expiry).
+
+    dividends: iterable of (years_to_ex_date, amount) for ex-dates before the expiry.
+    """
+    pv = sum(a * math.exp(-r * t) for t, a in dividends)
+    return forward * math.exp(-r * T) + pv
+
+
+def _dividends_between(dividends: pd.Series | None, start: pd.Timestamp, end: pd.Timestamp):
+    """Ex-dates in (start, end]; the ex-date morning is already past at the 15:45 snapshot."""
+    if dividends is None or len(dividends) == 0:
+        return []
+    d = dividends[(dividends.index > start) & (dividends.index <= end)]
+    return [((i - start).days / config.DAYS_PER_YEAR, float(a)) for i, a in d.items()]
+
+
+def atm_iv_by_expiry(day: pd.DataFrame, r: float) -> pd.DataFrame:
+    """Use when you need each expiry's implied forward and ATM IV for one date's chain.
+
+    ATM IV interpolates (linear in strike) between the nearest out-of-the-money put below the
+    forward and the nearest out-of-the-money call at or above it; NaN if either side is missing.
+    Returns columns expiration, dte, T, forward, atm_iv sorted by dte.
+    """
+    rows = []
+    q = usable_quotes(day)
+    for exp, g in q.groupby("expiration"):
+        dte = int(g["dte"].iloc[0])
+        T = dte / config.DAYS_PER_YEAR
+        if T <= 0:
+            continue
+        F = implied_forward(g, r, T)
+        iv = float("nan")
+        if np.isfinite(F):
+            puts = g[(g["right"] == "P") & (g["strike"] < F)]
+            calls = g[(g["right"] == "C") & (g["strike"] >= F)]
+            if len(puts) and len(calls):
+                pk = puts.loc[puts["strike"].idxmax()]
+                ck = calls.loc[calls["strike"].idxmin()]
+                ivp = implied_vol(pk["mid"], F, pk["strike"], T, r, "P")
+                ivc = implied_vol(ck["mid"], F, ck["strike"], T, r, "C")
+                if np.isfinite(ivp) and np.isfinite(ivc):
+                    w = (F - pk["strike"]) / (ck["strike"] - pk["strike"])
+                    iv = ivp + w * (ivc - ivp)
+        rows.append({"expiration": exp, "dte": dte, "T": T, "forward": F, "atm_iv": iv})
+    return pd.DataFrame(rows, columns=["expiration", "dte", "T", "forward", "atm_iv"]
+                        ).sort_values("dte").reset_index(drop=True)
+
+
+def snapshot_spot(term: pd.DataFrame, date, r: float, dividends: pd.Series | None = None,
+                  min_dte: int = 1) -> float:
+    """Use when you need the 15:45 spot used for hedging and marking.
+
+    The discounted implied forward of the nearest expiry with no ex-dividend date before it; if
+    every expiry has one, the nearest expiry's discounted forward plus PV of its known dividends.
+    """
+    date = pd.Timestamp(date)
+    t = term[(term["dte"] >= min_dte) & term["forward"].notna()]
+    for _, row in t.iterrows():
+        if not _dividends_between(dividends, date, pd.Timestamp(row["expiration"])):
+            return spot_from_forward(row["forward"], r, row["T"])
+    if len(t):
+        row = t.iloc[0]
+        divs = _dividends_between(dividends, date, pd.Timestamp(row["expiration"]))
+        return spot_from_forward(row["forward"], r, row["T"], divs)
+    return float("nan")
+
+
+def constant_maturity_iv(term: pd.DataFrame, target_days: int = config.IV_TARGET_DAYS) -> float:
+    """Use when you need constant-maturity ATM IV: linear in total variance between expiries.
+
+    Needs one expiry at or below and one at or above target_days (no extrapolation), else NaN.
+    """
+    t = term.dropna(subset=["atm_iv"])
+    if t.empty:
+        return float("nan")
+    exact = t[t["dte"] == target_days]
+    if len(exact):
+        return float(exact["atm_iv"].iloc[0])
+    lo, hi = t[t["dte"] < target_days], t[t["dte"] > target_days]
+    if lo.empty or hi.empty:
+        return float("nan")
+    a, b = lo.iloc[-1], hi.iloc[0]
+    wa, wb = a["atm_iv"] ** 2 * a["T"], b["atm_iv"] ** 2 * b["T"]
+    Tt = target_days / config.DAYS_PER_YEAR
+    w = wa + (wb - wa) * (Tt - a["T"]) / (b["T"] - a["T"])
+    return float(math.sqrt(w / Tt))
+
+
+def iv30_for_day(day: pd.DataFrame, date, r: float, dividends: pd.Series | None = None) -> dict:
+    """Use when you need one date's 30-day ATM IV and 15:45 spot from its chain."""
+    term = atm_iv_by_expiry(day, r)
+    return {"iv30": constant_maturity_iv(term), "spot": snapshot_spot(term, date, r, dividends),
+            "n_expiries": int(term["atm_iv"].notna().sum())}

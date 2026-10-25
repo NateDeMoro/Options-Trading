@@ -1,0 +1,50 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from vrp import signal
+
+
+def frame(iv, fc, band, ticker="SPY"):
+    n = len(iv)
+    return pd.DataFrame({"date": pd.date_range("2020-01-01", periods=n), "ticker": ticker,
+                         "iv": iv, "forecast": fc, "band": band})
+
+
+def test_variants_sign_and_scale_on_hand_example():
+    s = signal.compute_signals(frame([0.25], [0.20], [0.05]))
+    assert s["spread"].iloc[0] == pytest.approx(0.05)
+    assert s["ratio"].iloc[0] == pytest.approx(1.25)
+    assert s["band_z"].iloc[0] == pytest.approx(1.0)
+    under = signal.compute_signals(frame([0.15], [0.20], [0.05]))
+    assert under["spread"].iloc[0] < 0 and under["ratio"].iloc[0] < 1 and under["band_z"].iloc[0] < 0
+
+
+def test_premium_adjusted_uses_trailing_median():
+    n = 6
+    iv = [0.22, 0.22, 0.22, 0.22, 0.22, 0.30]
+    s = signal.compute_signals(frame(iv, [0.20] * n, [0.04] * n), window=5)
+    assert s["premium_z"].iloc[:4].isna().all()  # window not yet filled
+    assert s["premium_z"].iloc[4] == pytest.approx(0.0)
+    # spreads 0.02 x4 then 0.10 -> median of last 5 = 0.02 -> (0.10 - 0.02) / 0.04
+    assert s["premium_z"].iloc[5] == pytest.approx(2.0)
+
+
+def test_threshold_requires_strictly_above():
+    v = pd.Series([0.9, 1.0, 1.1])
+    assert signal.sell_flag(v, 1.0).tolist() == [False, False, True]
+
+
+def test_missing_inputs_give_no_trade():
+    s = signal.compute_signals(frame([0.25, 0.25, 0.25], [np.nan, 0.2, 0.2], [0.05, np.nan, 0.05]))
+    flags = signal.sell_flag(s["band_z"], 0.0)
+    assert flags.tolist() == [False, False, True]
+    assert not signal.sell_flag(s["premium_z"], -10).any()  # trailing window never fills
+
+
+def test_signals_are_computed_per_ticker():
+    a = frame([0.3] * 3, [0.2] * 3, [0.05] * 3, "A")
+    b = frame([0.2] * 3, [0.2] * 3, [0.05] * 3, "B")
+    s = signal.compute_signals(pd.concat([b, a]), window=2)
+    assert s.groupby("ticker")["spread"].mean().round(6).to_dict() == {"A": 0.1, "B": 0.0}
+    assert s[s.ticker == "A"]["premium_z"].iloc[1] == pytest.approx(0.0)

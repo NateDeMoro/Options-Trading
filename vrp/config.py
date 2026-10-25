@@ -40,3 +40,18 @@ CHAINS = PROCESSED / "chains"
 QUALITY_REPORT = PROCESSED / "quality_report.csv"
 COVERAGE_REPORT = PROCESSED / "coverage_missing.csv"
 RESULTS = DATA / "results"
+
+# Phase 2: vol model and signal
+TRADING_DAYS = 252  # annualization for realized vol
+DAYS_PER_YEAR = 365  # calendar-day year used for option time to expiry (matches quality.py)
+IV_TARGET_DAYS = 30  # constant-maturity implied vol horizon, calendar days
+HAR_HORIZON = 21  # trading days in the forward realized-vol target
+HAR_MIN_TRAIN_ROWS = 756  # three years of trading days before the first forecast
+HAR_VOL_FLOOR = 0.01  # annualized vol floor before taking logs (zero-variance days)
+BAND_WINDOW = 252  # trailing out-of-sample errors used for the forecast-error band
+BAND_MIN_ERRORS = 126  # fewer errors than this and the band is missing
+PREMIUM_WINDOW = 252  # trailing window for the spread median in the premium-adjusted z-score
+MZ_LAGS = 21  # Newey-West lag for Mincer-Zarnowitz standard errors
+FORECASTS = PROCESSED / "forecasts.parquet"
+IV30 = PROCESSED / "iv30.parquet"
+FORECAST_EVAL = RESULTS / "forecast_eval.csv"
