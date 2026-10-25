@@ -10,7 +10,7 @@ Volatility-selling backtest on sector ETF options (HAR-RV forecast vs implied vo
 | `pyproject.toml`, `uv.lock` | adding or changing dependencies (`uv add <pkg>`) |
 | `vrp/config.py` | changing tickers, dates, `HOLDOUT_START`, snapshot time, quote filters or data paths |
 | `vrp/data/schema.py` | changing the canonical chain table (contract for phases 2-4; update `tests/test_schema.py`) |
-| `vrp/data/fetch_options.py`, `calendar.py` | changing ThetaData downloads, caching/retries, trading days or early-close snapshot time |
+| `vrp/data/fetch_options.py`, `calendar.py` | changing ThetaData downloads, caching/retries/per-call deadline, trading days or early-close snapshot time |
 | `vrp/data/fetch_underlying.py`, `fetch_rates.py` | changing yfinance OHLC/splits or the FRED T-bill rate |
 | `vrp/data/quality.py` | changing quote flags, coverage check or the quality summary |
 | `vrp/data/build.py` | running phase 1: `uv run python -m vrp.data.build [--tickers ..] [--start ..] [--end ..]` |

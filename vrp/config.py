@@ -28,6 +28,7 @@ MIN_PARITY_STRIKES = 3  # strikes needed per expiry to judge a parity outlier
 FETCH_RETRIES = 3
 FETCH_BACKOFF_SECONDS = 2.0
 FETCH_WORKERS = 4
+FETCH_TIMEOUT_SECONDS = 300.0  # gRPC deadline per vendor call; a normal SPY day takes well under this
 
 DATA = ROOT / "data"
 RAW = DATA / "raw"

@@ -80,7 +80,7 @@ def main(argv=None) -> None:
     from thetadata import ThetaClient
     from vrp.data import fetch_rates, fetch_underlying
 
-    client = ThetaClient(dataframe_type="pandas")
+    client = fetch_options.with_deadline(ThetaClient(dataframe_type="pandas"))
     cal = TradingCalendar.load(client, args.start.year - 1, args.end.year)
     rates = fetch_rates.fetch_rates()["rate"]
     for ticker in args.tickers:

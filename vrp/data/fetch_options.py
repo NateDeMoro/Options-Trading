@@ -55,6 +55,35 @@ def _record_failure(cache_dir: Path, ticker: str, day: dt.date, error: str) -> N
         pd.concat([old[old["day"] != day.isoformat()], new]).to_csv(p, index=False)
 
 
+class _DeadlineStub:
+    """Proxy for a gRPC stub that adds a per-call deadline unless the caller set one."""
+
+    def __init__(self, stub, seconds: float):
+        self._stub = stub
+        self._seconds = seconds
+
+    def __getattr__(self, name):
+        method = getattr(self._stub, name)
+        if not callable(method):
+            return method
+
+        def call(*args, **kwargs):
+            kwargs.setdefault("timeout", self._seconds)
+            return method(*args, **kwargs)
+        return call
+
+
+def with_deadline(client, seconds: float = config.FETCH_TIMEOUT_SECONDS):
+    """Use when a ThetaClient must not hang: every vendor call gets a gRPC deadline.
+
+    thetadata's client passes no timeout, so a stalled stream blocks a worker forever. With the
+    deadline, gRPC cancels the call and raises DEADLINE_EXCEEDED, which _with_retries retries.
+    """
+    if not isinstance(client.stub, _DeadlineStub):
+        client.stub = _DeadlineStub(client.stub, seconds)
+    return client
+
+
 def moneyness_filter(df: pd.DataFrame, window: float = config.MONEYNESS_WINDOW) -> pd.DataFrame:
     """Use when trimming a raw chain to strikes near the money without an underlying price.
 
