@@ -56,3 +56,20 @@ MZ_LAGS = 21  # Newey-West lag for Mincer-Zarnowitz standard errors
 FORECASTS = PROCESSED / "forecasts.parquet"
 IV30 = PROCESSED / "iv30.parquet"
 FORECAST_EVAL = RESULTS / "forecast_eval.csv"
+
+# Phase 3: backtest engine
+TARGET_DTE = 30  # entry expiry closest to this many calendar days ...
+MIN_ENTRY_DTE = 21  # ... within [MIN_ENTRY_DTE, MAX_ENTRY_DTE]
+MAX_ENTRY_DTE = 45
+CONTRACT_MULTIPLIER = 100
+CAPITAL_PER_TICKER = 1_000_000.0  # fixed capital base per ticker
+ENTRIES_PER_CAPITAL = 21  # ladder depth: each entry's notional is capital / this
+COMMISSION_PER_CONTRACT = 0.65  # per option contract per leg, entry only
+HEDGE_COST_BPS = 1.0  # basis points of traded hedge notional
+FILL_FRACTION = 0.5  # share of the half-spread paid in the "fraction" fill mode
+MARGIN_PCT = 0.20  # CBOE naked-equity-option requirement: share of the underlying ...
+MARGIN_MIN_PCT = 0.10  # ... and the floor for out-of-the-money options
+COMBINED_TICKERS = ["XLE", "XLF", "XLK"]  # equal-capital primary portfolio (SPY reported alone)
+DAILY_PNL = RESULTS / "daily_pnl.parquet"
+POSITIONS = RESULTS / "positions.parquet"
+SKIPPED_DAYS = RESULTS / "skipped_days.parquet"

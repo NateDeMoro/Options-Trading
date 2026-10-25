@@ -61,3 +61,36 @@ def bs_chain(date, spot, iv, dtes, strikes, r=0.0, dividends=(), half_spread=0.0
     out["date"] = out["date"].astype("datetime64[ns]")
     out["expiration"] = out["expiration"].astype("datetime64[ns]")
     return out
+
+
+def friday_dtes(date, lo=1, hi=47):
+    """Calendar days from `date` to each Friday expiry in [lo, hi] (Fridays are trading days)."""
+    d = pd.Timestamp(date)
+    return [k for k in range(lo, hi + 1) if (d + pd.Timedelta(days=k)).weekday() == 4]
+
+
+def chains_for_path(ohlc, iv, r=0.0, half_spread=0.0, ticker="XLE", dividends=None, iv_fn_factory=None,
+                    lo=1, hi=47, width=0.08, step=2.0):
+    """One canonical chain per day of an OHLC path, priced at that day's close (the 15:45 spot).
+
+    Friday expiries only; strikes on a `step` grid within +/- `width` of spot so a strike persists
+    across days. dividends: list of (ex_date, amount) known to the chain on days before the ex-date.
+    iv_fn_factory(date) -> iv_fn(K, F, T) for per-expiry IV (None means flat `iv`).
+    """
+    frames = []
+    for date, row in ohlc.iterrows():
+        s = float(row["close"])
+        strikes = np.arange(math.ceil(s * (1 - width) / step) * step, s * (1 + width) + 1e-9, step)
+        divs = [((pd.Timestamp(ex) - date).days, a) for ex, a in (dividends or [])
+                if pd.Timestamp(ex) > date]
+        frames.append(bs_chain(date, s, iv, friday_dtes(date, lo, hi), strikes, r=r, dividends=divs,
+                               half_spread=half_spread, ticker=ticker,
+                               iv_fn=iv_fn_factory(date) if iv_fn_factory else None))
+    return pd.concat(frames, ignore_index=True)
+
+
+def flat_ohlc(n=60, price=100.0, start="2020-01-06"):
+    """A constant-price OHLC frame (zero realized vol) with the columns the engine reads."""
+    idx = pd.bdate_range(start, periods=n)
+    df = pd.DataFrame({"open": price, "high": price, "low": price, "close": price}, index=idx)
+    return df.assign(dividends=0.0, splits=0.0, close_traded=df["close"])
