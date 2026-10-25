@@ -191,3 +191,30 @@ def test_deep_itm_call_assigned_before_ex_dividend():
     pos = res.positions.iloc[0]
     assert bool(pos["call_assigned"]) and pos["assigned_date"] == ohlc.index[7]
     assert res.daily.set_index("date").loc[ex, "n_open"] == 1  # put leg still open
+
+
+# ---- date-format guard ------------------------------------------------------------------------
+
+def test_view_rejects_tz_aware_chain_dates():
+    ohlc = flat_ohlc(10)
+    chain = chains_for_path(ohlc, 0.2)
+    chain["date"] = chain["date"].dt.tz_localize("America/New_York")
+    with pytest.raises(ValueError, match="tz-naive"):
+        _view(ohlc, chain)
+
+
+def test_view_rejects_non_midnight_chain_dates():
+    ohlc = flat_ohlc(10)
+    chain = chains_for_path(ohlc, 0.2)
+    chain["date"] = chain["date"] + pd.Timedelta(hours=15, minutes=45)
+    with pytest.raises(ValueError, match="midnight"):
+        _view(ohlc, chain)
+
+
+def test_engine_raises_when_no_run_day_has_a_snapshot():
+    ohlc = flat_ohlc(10)
+    chain = chains_for_path(ohlc, 0.2)
+    other = flat_ohlc(10, start="2021-03-01")
+    eng = Engine(_view(ohlc, chain), _rates(ohlc), Always(), EngineParams(costs=CostModel.free_mid()))
+    with pytest.raises(ValueError, match="none match"):
+        eng.run("XLE", list(other.index))

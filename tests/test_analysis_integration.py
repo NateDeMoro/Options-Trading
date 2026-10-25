@@ -1,0 +1,169 @@
+import json
+import zlib
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from vrp import config, run_all
+from vrp.analysis import robustness
+from vrp.analysis.robustness import Registry, Spec
+
+TABLES = ["headline_metrics.csv", "inference.csv", "robustness_grid.csv", "crisis_windows.csv"]
+FIGURES = ["equity_curves.png", "drawdowns.png", "forecast_vs_realized.png",
+           "threshold_heatmap.png", "vol_surface.png"]
+
+
+def _daily(seed, spec, n_random=0, start="2018-01-02", end="2024-06-28", edge=0.0004):
+    idx = pd.bdate_range(start, end)
+    rng = np.random.default_rng(seed)
+    pid = spec.params_prefix
+    extra = f"{spec.variant}>{float(spec.threshold)}"
+    frames = []
+    for t in ["XLE", "XLF", "XLK", "COMBINED"]:
+        base = rng.normal(0.0002, 0.004, len(idx))
+        runs = [("always", pid, base), ("filtered", f"{pid}|{extra}", base + edge)]
+        runs += [("random", f"{pid}|{extra}|seed={s}", base + rng.normal(0, 0.0003, len(idx)))
+                 for s in range(n_random)]
+        for name, params, r in runs:
+            frames.append(pd.DataFrame({
+                "date": idx, "ticker": t, "strategy": name, "params": params, "ret_excess": r,
+                "ret_total": r, "pnl_total": r * 1e6, "pnl_excess": r * 1e6, "n_entries": 1,
+                "n_open": 1, "hedge_notional": 1e5, "option_notional": 1e5, "margin": 2e5,
+                "n_model_marks": 0}))
+    return pd.concat(frames, ignore_index=True)
+
+
+def _fake_runner(spec, n_random=0):
+    return _daily(zlib.crc32(spec.id.encode()) % 1000, spec, n_random)
+
+
+def _forecasts():
+    idx = pd.bdate_range("2018-01-02", "2024-06-28")
+    fc = pd.concat([pd.DataFrame({"date": idx, "ticker": t, "har_forecast": 0.2, "realized_fwd": 0.18,
+                                  "error_band": 0.03, "rv_trailing": 0.19, "iv30": 0.22})
+                    for t in ["XLE", "XLF", "XLK"]])
+    return fc
+
+
+def _grids():
+    g = pd.DataFrame(np.full((3, 5), 0.2), index=pd.Index([20, 30, 40], name="dte"),
+                     columns=np.linspace(-0.1, 0.1, 5))
+    return {"calm": g, "stressed": g * 2}
+
+
+def test_run_analysis_regenerates_every_table_and_figure(tmp_path):
+    tables, figs = tmp_path / "tables", tmp_path / "figs"
+    out = run_all.run_analysis(_fake_runner, _forecasts(), _grids(), tables, figs,
+                               tmp_path / "registry.json", tmp_path / "freeze.json",
+                               tmp_path / "holdout.json", n_random=6, n_boot=50)
+    for f in TABLES:
+        assert (tables / f).exists(), f
+    for f in FIGURES:
+        assert (figs / f).exists(), f
+    assert set(out) >= set(TABLES + FIGURES)
+    inf = pd.read_csv(tables / "inference.csv").iloc[0]
+    assert inf["n_trials"] == Registry(tmp_path / "registry.json").n_variants()
+    assert inf["n_trials"] == len(robustness.grid_specs())
+    grid = pd.read_csv(tables / "robustness_grid.csv")
+    assert {"XLE", "XLF", "XLK", "COMBINED"} <= set(grid["ticker"])
+    crisis = pd.read_csv(tables / "crisis_windows.csv")
+    assert not crisis["window"].isin(["2024-08", "2025-04"]).any()
+
+
+def test_headline_metrics_cover_every_ticker_and_strategy(tmp_path):
+    run_all.run_analysis(_fake_runner, _forecasts(), _grids(), tmp_path / "t", tmp_path / "f",
+                         tmp_path / "r.json", tmp_path / "fr.json", tmp_path / "h.json",
+                         n_random=3, n_boot=20)
+    h = pd.read_csv(tmp_path / "t" / "headline_metrics.csv")
+    assert set(h["ticker"]) == {"XLE", "XLF", "XLK", "COMBINED"}
+    assert set(h["strategy"]) == {"always", "filtered", "random"}
+    assert {"sharpe", "max_drawdown", "cvar_5", "peak_margin_share"} <= set(h.columns)
+
+
+def test_rerun_after_freeze_does_not_touch_the_registry(tmp_path):
+    kw = dict(n_random=2, n_boot=20)
+    args = (_forecasts(), _grids(), tmp_path / "t", tmp_path / "f", tmp_path / "r.json",
+            tmp_path / "fr.json", tmp_path / "h.json")
+    run_all.run_analysis(_fake_runner, *args, **kw)
+    reg = Registry(tmp_path / "r.json")
+    robustness.freeze(reg, Spec(), tmp_path / "fr.json")
+    before = (tmp_path / "r.json").read_text()
+    run_all.run_analysis(_fake_runner, *args, **kw)
+    assert (tmp_path / "r.json").read_text() == before
+
+
+def test_holdout_stage_runs_once_and_unlocks_post_holdout_crisis_windows(tmp_path):
+    def runner(spec, n_random=0):
+        return _daily(1, spec, n_random, start="2018-01-02", end="2025-06-30")
+
+    args = (_forecasts(), _grids(), tmp_path / "t", tmp_path / "f", tmp_path / "r.json",
+            tmp_path / "fr.json", tmp_path / "h.json")
+    run_all.run_analysis(runner, *args, n_random=2, n_boot=20)
+    run_all.freeze_choices(tmp_path / "r.json", tmp_path / "fr.json")
+    res = run_all.run_holdout(runner, tmp_path / "fr.json", tmp_path / "r.json", tmp_path / "h.json",
+                              n_boot=20)
+    assert res["start"] >= str(config.HOLDOUT_START)
+    with pytest.raises(robustness.HoldoutError):
+        run_all.run_holdout(runner, tmp_path / "fr.json", tmp_path / "r.json", tmp_path / "h.json",
+                            n_boot=20)
+    run_all.run_analysis(runner, *args, n_random=2, n_boot=20)
+    crisis = pd.read_csv(tmp_path / "t" / "crisis_windows.csv")
+    assert {"2024-08", "2025-04"} <= set(crisis["window"])
+    assert json.loads((tmp_path / "h.json").read_text())["n_variants"] == len(robustness.grid_specs())
+
+
+def test_make_runner_drives_the_backtest_on_synthetic_inputs(tmp_path):
+    from tests.test_backtest_build import _write
+    from vrp.data.calendar import TradingCalendar
+
+    ohlc = _write(tmp_path)
+    run_fn = run_all.make_runner(
+        ["XLE", "XLF", "XLK"], holdout=ohlc.index[90], scratch=tmp_path / "scratch",
+        chains_dir=tmp_path / "chains", underlying_dir=tmp_path / "und",
+        rates_path=tmp_path / "rates.parquet", forecasts_path=tmp_path / "forecasts.parquet",
+        iv30_path=tmp_path / "iv30.parquet", calendar=TradingCalendar(set(), {}))
+    daily = run_fn(Spec(cost_level="zero", fill="mid"), 2)
+    assert set(daily["strategy"]) == {"always", "filtered", "random"}
+    assert (tmp_path / "scratch" / "pre" / "daily.parquet").exists()
+    prim = run_all._primary_rows(daily, Spec(cost_level="zero", fill="mid"))
+    assert set(prim["strategy"]) == {"always", "filtered", "random"}
+
+
+def test_holdout_vol_rebuild_leaves_pre_holdout_forecasts_and_iv_unchanged(tmp_path, monkeypatch):
+    from tests.synthetic import bs_chain, gbm_ohlc
+    from vrp.vol import build as vol_build
+
+    ohlc = gbm_ohlc(1400, vol=0.18, seed=11)
+    holdout = ohlc.index[1300]
+    und, chains = tmp_path / "und", tmp_path / "chains"
+    und.mkdir()
+    chains.mkdir()
+    ohlc.assign(dividends=0.0, splits=0.0, close_traded=ohlc["close"]).to_parquet(und / "SPY.parquet")
+    pd.DataFrame({"dtb3": 1.0, "rate": 0.01}, index=ohlc.index).to_parquet(tmp_path / "rates.parquet")
+    dates = list(ohlc.index[1100:1110]) + list(ohlc.index[1295:1305])  # straddles the holdout
+    pd.concat([bs_chain(d, ohlc.loc[d, "close"], 0.2, [21, 45], np.arange(60, 141, 2.5), r=0.01,
+                        ticker="SPY") for d in dates]).to_parquet(chains / "SPY.parquet")
+    paths = dict(chains_dir=chains, underlying_dir=und, rates_path=tmp_path / "rates.parquet")
+    vol_build.run(["SPY"], holdout=holdout, forecasts_path=tmp_path / "fc.parquet",
+                  iv30_path=tmp_path / "iv.parquet", eval_path=tmp_path / "eval.csv", **paths)
+
+    seen = {}
+    monkeypatch.setattr(run_all, "make_runner",
+                        lambda tickers, **kw: seen.update(kw) or (lambda spec, n=0: pd.DataFrame()))
+    run_all.make_holdout_runner(["SPY"], inputs_dir=tmp_path / "hin", **paths)(Spec(), 0)
+    assert seen["holdout"] == run_all.FAR_FUTURE and seen["tag"] == "holdout"
+
+    pre_fc, pre_iv = pd.read_parquet(tmp_path / "fc.parquet"), pd.read_parquet(tmp_path / "iv.parquet")
+    new_fc = pd.read_parquet(tmp_path / "hin" / "forecasts.parquet")
+    new_iv = pd.read_parquet(tmp_path / "hin" / "iv30.parquet")
+    assert len(new_fc) > len(pre_fc) and new_fc["date"].max() > holdout  # it really extends past it
+    assert new_iv["date"].max() > holdout and pre_iv["date"].max() < holdout
+    cut = new_fc[new_fc["date"] < holdout].reset_index(drop=True)
+    cols = ["date", "ticker", "har_forecast", "error_band", "rv_trailing"]  # every column the signal reads
+    pd.testing.assert_frame_equal(cut[cols], pre_fc[cols].reset_index(drop=True), check_exact=True)
+    both = cut.merge(pre_fc, on=["date", "ticker"], suffixes=("", "_pre"))
+    known = both["realized_fwd_pre"].notna()  # outcome column: only its unknown tail may be filled in
+    assert (both.loc[known, "realized_fwd"] == both.loc[known, "realized_fwd_pre"]).all()
+    pd.testing.assert_frame_equal(new_iv[new_iv["date"] < holdout].reset_index(drop=True),
+                                  pre_iv.reset_index(drop=True), check_exact=True)
