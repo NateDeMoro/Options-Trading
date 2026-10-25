@@ -6,6 +6,8 @@ random-sell are compared with the filter over those days only. Random-sell enter
 round(rate * eligible days) days per ticker, drawn without replacement from a seeded generator,
 where rate is the filter's per-ticker entry rate.
 """
+import zlib
+
 import numpy as np
 import pandas as pd
 
@@ -59,7 +61,6 @@ class RandomSell(Strategy):
     """Use for the random baseline: the filter's per-ticker entry count on random eligible days."""
 
     def __init__(self, frame: pd.DataFrame, seed: int):
-        rng = np.random.default_rng(seed)
         self.days = {}
         for t, g in frame.groupby("ticker"):
             elig = g.loc[g["eligible"], "date"].sort_values().to_numpy()
@@ -67,6 +68,7 @@ class RandomSell(Strategy):
                 self.days[t] = set()
                 continue
             k = int(g["sell"].sum())
+            rng = np.random.default_rng([seed, zlib.crc32(str(t).encode())])  # per ticker: independent of the ticker set
             idx = rng.choice(len(elig), size=k, replace=False)
             self.days[t] = set(pd.DatetimeIndex(elig[idx]))
 

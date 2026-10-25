@@ -152,8 +152,8 @@ def _day_state(chain: pd.DataFrame, t: pd.Timestamp, r: float, divs: pd.Series):
     flags = chain["flag_any"] if "flag_any" in chain else [False] * len(chain)
     quotes = {}
     for (e, k, rt, b, a, m), fl in zip(chain[cols].itertuples(index=False, name=None), flags):
-        quotes[(pd.Timestamp(e), float(k), rt)] = (b, a, m, leg_usable({"bid": b, "ask": a,
-                                                                          "flag_any": fl}))
+        quotes.setdefault((pd.Timestamp(e), float(k), rt), (b, a, m, leg_usable(
+            {"bid": b, "ask": a, "flag_any": fl})))  # first duplicate wins, as in selection
     return _DayState(term, float(spot), fwd, quotes)
 
 
