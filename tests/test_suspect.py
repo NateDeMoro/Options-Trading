@@ -65,6 +65,18 @@ def test_refetch_deletes_and_refetches_only_the_listed_days(tmp_path):
     assert suspect.find_suspect_days(tmp_path, "XLE", DAY, DAY, CAL).empty
 
 
+def test_failed_refetch_keeps_the_old_cached_day_and_leaves_no_temp_files(tmp_path):
+    from unittest.mock import MagicMock
+    bad = _write(tmp_path, [40.0, 44.0, 56.0, 60.0])
+    before = bad.read_bytes()
+    client = MagicMock()
+    client.option_at_time_quote.side_effect = RuntimeError("vendor down")
+    res = suspect.refetch_suspect_days(client, "XLE", [DAY], CAL, tmp_path, retries=2, backoff=0.0)
+    assert [r.status for r in res] == ["failed"]
+    assert bad.read_bytes() == before  # the old file is still there
+    assert not any(p.name.startswith(".refetch-") for p in tmp_path.iterdir())
+
+
 def test_cli_flag_runs_the_read_only_diagnostic_without_the_download(monkeypatch):
     from vrp.data import build
     seen = {}

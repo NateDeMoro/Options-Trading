@@ -2,10 +2,11 @@
 
 Open when a cached ticker-day may have been trimmed around a wrong forward by the old moneyness
 filter (a zero or crossed quote hijacked the forward proxy) or when re-fetching exactly those days.
-`find_suspect_days` only reads the cache. `refetch_suspect_days` deletes only the listed days'
-cache files, then downloads them again (needs a ThetaData client).
+`find_suspect_days` only reads the cache. `refetch_suspect_days` replaces only the listed days'
+cache files only after a successful re-download (needs a ThetaData client).
 """
 import datetime as dt
+import tempfile
 from pathlib import Path
 
 import pandas as pd
@@ -55,15 +56,25 @@ def find_suspect_days(cache_dir: Path, ticker: str, start: dt.date, end: dt.date
 
 
 def refetch_suspect_days(client, ticker: str, days, cal: TradingCalendar,
-                         cache_dir: Path = config.RAW_OPTIONS) -> list:
-    """Use to re-download exactly the given days: deletes only each day's cache file, then fetches.
+                         cache_dir: Path = config.RAW_OPTIONS, retries: int = config.FETCH_RETRIES,
+                         backoff: float = config.FETCH_BACKOFF_SECONDS) -> list:
+    """Use to re-download exactly the given days without ever losing a usable cached day.
 
-    Returns the FetchResult per day. Other cached days and the failures log are untouched.
+    Each day is downloaded into a temporary directory next to the cache and the cached file is
+    replaced only when the download succeeded ("fetched" or "empty"); on "failed" the old file is
+    left in place (and the failures log untouched). Returns the FetchResult per day. Other cached
+    days are untouched.
     """
     results = []
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
     for d in days:
-        path = fetch_options.cache_path(cache_dir, ticker, d)
-        if path.exists():
-            path.unlink()
-        results.append(fetch_options.fetch_day(client, ticker, d, cal, cache_dir))
+        with tempfile.TemporaryDirectory(prefix=".refetch-", dir=cache_dir) as tmp:
+            res = fetch_options.fetch_day(client, ticker, d, cal, Path(tmp), retries, backoff)
+            new = fetch_options.cache_path(tmp, ticker, d)
+            if res.status in ("fetched", "empty") and new.exists():
+                path = fetch_options.cache_path(cache_dir, ticker, d)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                new.replace(path)
+        results.append(res)
     return results

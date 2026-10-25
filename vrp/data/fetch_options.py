@@ -132,6 +132,13 @@ def _write_atomic(df: pd.DataFrame, path: Path) -> None:
     tmp.replace(path)
 
 
+def _prior_day_had_no_data(cache_dir: Path, ticker: str, prev: dt.date) -> bool:
+    """Use to tell a prior day the vendor has no data for (its cached snapshot is an empty file)
+    from one that is merely not fetched yet or failed."""
+    p = cache_path(cache_dir, ticker, prev)
+    return p.exists() and pd.read_parquet(p).empty
+
+
 def fetch_day(client, ticker: str, day: dt.date, cal: TradingCalendar, cache_dir: Path = config.RAW_OPTIONS,
               retries: int = config.FETCH_RETRIES, backoff: float = config.FETCH_BACKOFF_SECONDS,
               sleep=time.sleep) -> FetchResult:
@@ -139,7 +146,9 @@ def fetch_day(client, ticker: str, day: dt.date, cal: TradingCalendar, cache_dir
 
     One option_at_time_quote call (expiration="*", one-day range, minute-boundary time) plus one
     option_history_eod call for the previous trading day's volume only. The cached frame is the
-    locally filtered quotes with a prev_day_volume column.
+    locally filtered quotes with a prev_day_volume column. If the prior-day report is empty because
+    the prior day had no data (its cached snapshot is empty), the day is cached with NaN prior-day
+    volume; any other missing report is a retryable failure.
     """
     path = cache_path(cache_dir, ticker, day)
     if path.exists():
@@ -162,17 +171,32 @@ def fetch_day(client, ticker: str, day: dt.date, cal: TradingCalendar, cache_dir
         eod = _with_retries(lambda: client.option_history_eod(
             start_date=prev, end_date=prev, symbol=ticker, expiration="*",
             max_dte=config.MAX_DTE + (day - prev).days), retries, backoff, sleep)
-    except Exception as e:  # noqa: BLE001 - incl. NoDataFoundError: no prior volume, retry later
+    except NoDataFoundError as e:
+        eod = None
+        err = f"eod: {e}"
+    except Exception as e:  # noqa: BLE001 - transient vendor errors: retry later
         _record_failure(cache_dir, ticker, day, f"eod: {e}")
         return FetchResult(day, "failed", f"eod: {e}")
-    if eod.empty:
-        _record_failure(cache_dir, ticker, day, "eod: empty prior-day report")
-        return FetchResult(day, "failed", "eod: empty prior-day report")
+    else:
+        err = "eod: empty prior-day report"
+        if not eod.empty:
+            err = ""
+    if err:
+        # No prior-day report is permanent when the prior day itself has no data (the vendor
+        # dropped it, e.g. XLF 2016-09-19 after the distribution): cache with unknown volume.
+        # Otherwise it may be transient, so fail and stay retryable.
+        if not _prior_day_had_no_data(cache_dir, ticker, prev):
+            _record_failure(cache_dir, ticker, day, err)
+            return FetchResult(day, "failed", err)
+        eod = None
     quotes = quotes.copy()
     dte = (pd.to_datetime(quotes["expiration"]) - pd.Timestamp(day)).dt.days
     quotes = quotes[(dte >= 0) & (dte <= config.MAX_DTE)]
     quotes = moneyness_filter(quotes)
-    quotes = attach_prev_volume(quotes, eod)
+    if eod is None:
+        quotes = quotes.assign(prev_day_volume=float("nan"))  # unknown, not zero: never read as stale
+    else:
+        quotes = attach_prev_volume(quotes, eod)
     _write_atomic(quotes.reset_index(drop=True), path)
     return FetchResult(day, "fetched" if len(quotes) else "empty")
 

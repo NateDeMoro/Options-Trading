@@ -4,14 +4,13 @@ Open when changing which variants are swept, which windows are reported, or how 
 freeze guards the holdout. Every variant run is recorded in the registry (its count and the
 dispersion of its filtered-strategy daily Sharpe ratios feed the deflated Sharpe). Every sweep
 spec and the primary are scored on one common sample (from the latest first-entry date across
-specs), so Sharpe ratios, the heatmap and the trial variance compare like with like. `freeze` stores the registry digest
+specs, or the fixed config.PRIMARY_SAMPLE_START), so Sharpe ratios, the heatmap and the trial variance compare like with like. `freeze` stores the registry digest
 with the chosen spec; the holdout evaluation (inference.evaluate_holdout) refuses if the registry
 changed afterwards. Pre-holdout only, except the post-holdout crisis windows which stay withheld
 until the holdout has been run.
 """
 import hashlib
 import json
-import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -29,6 +28,10 @@ THRESHOLDS = {"band_z": [0.0, 0.5, 1.0, 1.5, 2.0], "premium_z": [0.0, 0.5, 1.0, 
 FILLS = ["bidask", "fraction", "mid"]
 COST_LEVELS = {"zero": 0.0, "base": 1.0, "double": 2.0}
 HEDGE_EVERY = [1, 5]  # daily (main) and weekly
+
+
+class RegistryError(RuntimeError):
+    """Raised when the registry cannot support a deflated Sharpe (fewer than two scored variants)."""
 
 
 class HoldoutError(RuntimeError):
@@ -88,21 +91,32 @@ class Registry:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.entries, indent=1, sort_keys=True))
 
+    def _trials(self) -> dict:
+        """Use for the latest finite filtered daily Sharpe of each distinct variant; both the
+        deflated Sharpe's N and its trial variance come from this one set. Raises RegistryError
+        with fewer than two (an old-format registry, or a single run: nothing to deflate by)."""
+        latest = {}
+        for e in self.entries:
+            latest.pop(e["id"], None)  # a rerun without the field replaces (and drops) the older run
+            x = e.get("sharpe_filtered_daily")
+            if x is not None and np.isfinite(x):
+                latest[e["id"]] = x
+        if len(latest) < 2:
+            raise RegistryError(
+                f"{len(latest)} registry variants have a filtered daily Sharpe (need at least 2); "
+                "the registry is from old code or the grid was not run - re-run the sweep "
+                "(delete the old registry first)")
+        return latest
+
     def n_variants(self) -> int:
-        """Use for the number of distinct variants tried (the N in the deflated Sharpe)."""
-        return len({e["id"] for e in self.entries})
+        """Use for the number of distinct variants tried (the N in the deflated Sharpe): those with
+        a filtered daily Sharpe, the same set trial_variance uses."""
+        return len(self._trials())
 
     def trial_variance(self) -> float:
         """Use for the variance of the filtered strategy's daily Sharpe across distinct variants
-        (latest run each); entries without that field are ignored."""
-        latest = {e["id"]: e["sharpe_filtered_daily"] for e in self.entries
-                  if "sharpe_filtered_daily" in e}
-        stale = {e["id"] for e in self.entries} - set(latest)
-        if stale:
-            warnings.warn(f"{len(stale)} registry variants lack sharpe_filtered_daily (old runs); "
-                          "the deflated-Sharpe trial variance ignores them - re-run the grid")
-        v = [x for x in latest.values() if x is not None and np.isfinite(x)]
-        return float(np.var(v, ddof=1)) if len(v) > 1 else 0.0
+        (latest run each); the same set as n_variants."""
+        return float(np.var(list(self._trials().values()), ddof=1))
 
     def digest(self) -> str:
         """Use to detect any change to the registry after freezing."""
@@ -176,18 +190,19 @@ def variant_metrics(daily: pd.DataFrame, ticker: str = "COMBINED") -> dict:
             "n_obs": int(len(act))}
 
 
-def run_sweep(specs, run_fn, registry: Registry) -> pd.DataFrame:
+def run_sweep(specs, run_fn, registry: Registry, start=None) -> pd.DataFrame:
     """Use to run each spec via run_fn(spec) -> daily frame and tabulate it per ticker.
 
-    Every spec is first run, then all are trimmed to one common start (the latest first-entry date
-    across specs; column `common_start`) before anything is scored or recorded, so the registry
+    Every spec is first run, then all are trimmed to one common start (`start` when given, as the
+    pipeline does with config.PRIMARY_SAMPLE_START; else the latest first-entry date across specs;
+    column `common_start`) before anything is scored or recorded, so the registry
     Sharpe ratios, the trial variance and the heatmap share one sample. Every spec is recorded in
     the registry (COMBINED metrics). The table has one row per (spec, ticker) with the Sharpe of
     filtered and always-sell and their difference.
     """
     specs = list(specs)
     dailies = [run_fn(spec) for spec in specs]
-    start = common_start(dailies)
+    start = common_start(dailies) if start is None else pd.Timestamp(start)
     rows = []
     for spec, daily in zip(specs, dailies):
         daily = daily.iloc[0:0] if pd.isna(start) else trim_from(daily, start)

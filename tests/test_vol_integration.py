@@ -27,7 +27,7 @@ def test_har_forecast_level_is_plausible_on_constant_vol_gbm():
 def test_iv_recovered_from_synthetic_chain():
     day = bs_chain("2020-03-02", 100.0, 0.21, [21, 45], np.arange(80, 121, 2.5), r=0.02)
     # flat in calendar time is not flat in trading-day time, so IV30 is near (not at) the input
-    assert implied.iv30_for_day(day, "2020-03-02", 0.02)["iv30"] == pytest.approx(0.21, abs=0.004)
+    assert implied.iv30_for_day(day, "2020-03-02", 0.02)["iv30"] == pytest.approx(0.21, abs=0.008)
     assert implied.iv30_for_day(day, "2020-03-02", 0.02)["spot"] == pytest.approx(100.0, abs=1e-6)
 
 

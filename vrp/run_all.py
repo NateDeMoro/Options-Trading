@@ -88,16 +88,15 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
     frozen = Path(freeze_path).exists()
     grid_path = tables_dir / "robustness_grid.csv"
     primary = _primary_rows(run_fn(PRIMARY, n_random), PRIMARY)
+    sample_start = pd.Timestamp(config.PRIMARY_SAMPLE_START)  # fixed in config, not from the grid
     if frozen and grid_path.exists():
         grid = pd.read_csv(grid_path)  # the registry is locked; reuse the stored sweep
         if "common_start" in grid:
             grid["common_start"] = pd.to_datetime(grid["common_start"])
     else:
-        grid = robustness.run_sweep(robustness.grid_specs(), run_fn, registry)
+        grid = robustness.run_sweep(robustness.grid_specs(), run_fn, registry, start=sample_start)
         grid.to_csv(grid_path, index=False)
-    # the primary shares the sweep's common start (its own first entry for an old stored grid)
-    start = grid["common_start"].dropna().min() if "common_start" in grid else pd.NaT
-    primary = robustness.trim_to_analysis(primary) if pd.isna(start) else robustness.trim_from(primary, start)
+    primary = robustness.trim_from(primary, sample_start)  # the same start as every sweep spec
     holdout_done = Path(holdout_path).exists()
     full = primary
     if holdout_done:
@@ -135,11 +134,13 @@ def run_holdout(run_fn, freeze_path, registry_path, result_path, n_boot: int = 2
 
 # ---- real-data wiring --------------------------------------------------------------------------
 
-def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch=SWEEP_DIR, **paths):
+def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch=SWEEP_DIR,
+                start=None, **paths):
     """Use for the real run_fn(spec, n_random=0): the phase 3 backtest for one spec.
 
     The primary spec with random draws writes the canonical data/results outputs; sweep specs
-    write scratch files under `scratch` (data/results/sweep). `holdout` is the date the dated view cuts at.
+    write scratch files under `scratch` (data/results/sweep). `holdout` is the date the dated view cuts at;
+    `start` is the first simulated day (the holdout run starts at HOLDOUT_START).
     """
     from vrp.backtest import build
 
@@ -151,14 +152,15 @@ def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch
                {"out_daily": d / "daily.parquet", "out_positions": d / "pos.parquet",
                 "out_skips": d / "skips.parquet"})
         daily, _, _ = build.run(tickers, names, spec.cost_model(), spec.variant, spec.threshold,
-                                n_random, spec.hedge_every, holdout=holdout, **paths, **out)
+                                n_random, spec.hedge_every, holdout=holdout, start=start, **paths, **out)
         return daily
 
     return run_fn
 
 
 def make_holdout_runner(tickers, inputs_dir=None, **paths):
-    """Use for the one holdout run: rebuild forecasts and IV past the holdout, then backtest.
+    """Use for the one holdout run: rebuild forecasts and IV past the holdout, then backtest from HOLDOUT_START
+    (positions opened earlier are never simulated, so none of their P&L enters the holdout).
 
     Phase 2 outputs are pre-holdout only, so this extends them into a separate directory; the
     walk-forward fits are expanding, so forecasts before the holdout are unchanged (tested in
@@ -176,8 +178,8 @@ def make_holdout_runner(tickers, inputs_dir=None, **paths):
             vol_build.run(tickers, holdout=FAR_FUTURE, forecasts_path=fpath, iv30_path=ipath,
                           eval_path=d / "forecast_eval.csv",
                           **{k: v for k, v in paths.items() if k in VOL_PATHS})
-        return make_runner(tickers, holdout=FAR_FUTURE, tag="holdout", forecasts_path=fpath,
-                           iv30_path=ipath, **paths)(spec, 0)
+        return make_runner(tickers, holdout=FAR_FUTURE, tag="holdout", start=config.HOLDOUT_START,
+                           forecasts_path=fpath, iv30_path=ipath, **paths)(spec, 0)
 
     return run_fn
 

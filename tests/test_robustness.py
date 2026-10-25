@@ -73,6 +73,23 @@ def test_registry_counts_distinct_variants_and_reports_trial_variance(tmp_path):
     assert reg.trial_variance() == pytest.approx(np.var([0.02, 0.01], ddof=1))
     reg.record(Spec(threshold=1.5), {"sharpe_active_daily": 1.0})  # an old-format entry is ignored
     assert reg.trial_variance() == pytest.approx(np.var([0.02, 0.01], ddof=1))
+    assert reg.n_variants() == 2  # N counts the same entries the variance uses
+
+
+def test_registry_raises_when_fewer_than_two_variants_have_a_filtered_sharpe(tmp_path):
+    reg = Registry(tmp_path / "r.json")
+    with pytest.raises(robustness.RegistryError, match="at least 2"):
+        reg.trial_variance()
+    for i in range(3):  # an old-format registry: no filtered daily Sharpes at all
+        reg.record(Spec(threshold=float(i)), {"sharpe_active_daily": 0.1, "n_obs": 10})
+    for call in (reg.trial_variance, reg.n_variants):
+        with pytest.raises(robustness.RegistryError, match="at least 2"):
+            call()
+    reg.record(Spec(), {"sharpe_filtered_daily": 0.01})
+    with pytest.raises(robustness.RegistryError):  # one scored variant is still not enough
+        reg.n_variants()
+    with pytest.raises(robustness.RegistryError):
+        robustness.freeze(reg, Spec(), tmp_path / "fr.json")
 
 
 def test_analysis_start_is_first_entry_day():
@@ -140,7 +157,8 @@ def test_pre_holdout_windows_never_include_post_holdout_dates():
 def _frozen(tmp_path):
     reg = Registry(tmp_path / "registry.json")
     reg.record(Spec(), {"sharpe_active_daily": 0.02, "sharpe_filtered": 1.0, "sharpe_always": 0.5,
-                        "n_obs": 100})
+                        "sharpe_filtered_daily": 0.06, "n_obs": 100})
+    reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.04})
     robustness.freeze(reg, Spec(), tmp_path / "freeze.json")
     return reg
 
@@ -186,3 +204,11 @@ def test_crisis_table_random_rows_are_medians_over_draws_not_sums():
     t = robustness.crisis_table(pd.concat(frames), holdout_done=False)
     row = t[(t["window"] == "2020-03") & (t["strategy"] == "random")].iloc[0]
     assert row["n_days"] == len(idx) and row["total_return"] == pytest.approx(0.001 * len(idx))
+
+
+def test_primary_sample_start_is_a_fixed_config_constant_from_the_longest_warmup():
+    assert config.SIGNAL_WARMUP_DAYS == 201  # premium_z: ceil(0.8 * 252) - 1; band needs only 147
+    first = np.busday_offset(config.OPTION_START.isoformat(), 0, roll="forward")
+    got = np.busday_count(first, np.datetime64(config.PRIMARY_SAMPLE_START))
+    assert got == config.SIGNAL_WARMUP_DAYS + config.HOLIDAY_ALLOWANCE_DAYS
+    assert config.PRIMARY_SAMPLE_START < config.HOLDOUT_START

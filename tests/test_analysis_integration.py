@@ -153,6 +153,7 @@ def test_holdout_vol_rebuild_leaves_pre_holdout_forecasts_and_iv_unchanged(tmp_p
                         lambda tickers, **kw: seen.update(kw) or (lambda spec, n=0: pd.DataFrame()))
     run_all.make_holdout_runner(["SPY"], inputs_dir=tmp_path / "hin", **paths)(Spec(), 0)
     assert seen["holdout"] == run_all.FAR_FUTURE and seen["tag"] == "holdout"
+    assert seen["start"] == config.HOLDOUT_START  # no position opened before it is simulated
 
     pre_fc, pre_iv = pd.read_parquet(tmp_path / "fc.parquet"), pd.read_parquet(tmp_path / "iv.parquet")
     new_fc = pd.read_parquet(tmp_path / "hin" / "forecasts.parquet")
@@ -169,7 +170,8 @@ def test_holdout_vol_rebuild_leaves_pre_holdout_forecasts_and_iv_unchanged(tmp_p
                                   pre_iv.reset_index(drop=True), check_exact=True)
 
 
-def test_primary_and_sweep_share_one_common_start_and_dsr_uses_filtered_sharpes(tmp_path):
+def test_primary_and_sweep_share_one_common_start_and_dsr_uses_filtered_sharpes(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "PRIMARY_SAMPLE_START", pd.Timestamp("2018-04-02").date())
     late = {"band_z>2": "2018-04-02"}  # one spec only gets a defined signal later
 
     def runner(spec, n_random=0):
@@ -206,3 +208,27 @@ def test_inference_table_deflates_the_filtered_sharpe_not_the_active_series(tmp_
     inf = run_all.inference_table(d, reg, n_boot=20).iloc[0]
     f = robustness.returns(d, "filtered")
     assert inf["sr_daily"] == pytest.approx(f.mean() / f.std(ddof=1))
+
+
+def test_adding_a_variant_does_not_move_the_primarys_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "PRIMARY_SAMPLE_START", pd.Timestamp("2018-04-02").date())
+    late_spec = Spec(variant="premium_z", threshold=2.0)
+
+    def runner(spec, n_random=0):
+        d = _daily(zlib.crc32(spec.id.encode()) % 1000, spec, n_random)
+        if spec == late_spec:  # a longer warm-up: no entries until much later
+            d.loc[(d["strategy"] == "always") & (d["date"] < "2019-06-03"), "n_entries"] = 0
+        return d
+
+    starts = []
+    for name, extra in (("small", []), ("big", [late_spec])):
+        monkeypatch.setattr(robustness, "grid_specs", lambda extra=extra: [Spec(), Spec(threshold=2.0)] + extra)
+        tables = tmp_path / name
+        run_all.run_analysis(runner, _forecasts(), _grids(), tables, tmp_path / f"f{name}",
+                             tmp_path / f"{name}.json", tmp_path / f"fr{name}.json",
+                             tmp_path / f"h{name}.json", n_random=2, n_boot=20)
+        grid = pd.read_csv(tables / "robustness_grid.csv", parse_dates=["common_start"])
+        inf = pd.read_csv(tables / "inference.csv").iloc[0]
+        starts.append((grid["common_start"].unique().tolist(), inf["n_obs"]))
+    assert starts[0] == starts[1]
+    assert starts[0][0] == [pd.Timestamp("2018-04-02")]

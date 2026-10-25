@@ -180,24 +180,31 @@ def constant_maturity_iv(term: pd.DataFrame, target_days: int = config.IV_TARGET
 
     Needs one expiry at or below and one at or above target_days (no extrapolation), else NaN.
     Total variance (IV^2 x calendar-year time) is interpolated linearly in trading-day time when
-    `target_tdays` and the term's `tdays` are given, else in calendar days.
+    `target_tdays` and the term's `tdays` are given and annualized as w * 252 / target_tdays (the
+    HAR forecast's units, so a constant true vol gives the same IV30 on every weekday); otherwise
+    it is interpolated and annualized in calendar days.
     """
     t = term.dropna(subset=["atm_iv"])
     if t.empty:
         return float("nan")
+    use_td = target_tdays is not None and "tdays" in t
     exact = t[t["dte"] == target_days]
     if len(exact):
-        return float(exact["atm_iv"].iloc[0])
+        a = exact.iloc[0]
+        if not use_td:
+            return float(a["atm_iv"])
+        return float(math.sqrt(a["atm_iv"] ** 2 * a["T"] * config.TRADING_DAYS / target_tdays))
     lo, hi = t[t["dte"] < target_days], t[t["dte"] > target_days]
     if lo.empty or hi.empty:
         return float("nan")
     a, b = lo.iloc[-1], hi.iloc[0]
     wa, wb = a["atm_iv"] ** 2 * a["T"], b["atm_iv"] ** 2 * b["T"]
-    Tt = target_days / config.DAYS_PER_YEAR
-    if target_tdays is not None and "tdays" in t:
+    if use_td:
         frac = (target_tdays - a["tdays"]) / (b["tdays"] - a["tdays"])
-    else:
-        frac = (Tt - a["T"]) / (b["T"] - a["T"])
+        w = wa + (wb - wa) * frac
+        return float(math.sqrt(w * config.TRADING_DAYS / target_tdays))  # trading-day units, as HAR
+    Tt = target_days / config.DAYS_PER_YEAR
+    frac = (Tt - a["T"]) / (b["T"] - a["T"])
     w = wa + (wb - wa) * frac
     return float(math.sqrt(w / Tt))
 

@@ -94,6 +94,45 @@ def test_empty_prior_day_eod_records_retryable_failure_and_does_not_cache(tmp_pa
     assert _fetch(c2, tmp_path).status == "fetched"
 
 
+def _cache_empty_prior_day(tmp_path):
+    fetch_options._write_atomic(pd.DataFrame(), fetch_options.cache_path(
+        tmp_path, "XLE", dt.date(2020, 1, 2)))
+
+
+@pytest.mark.parametrize("empty_report", ["frame", "no_data"])
+def test_empty_prior_report_after_a_no_data_prior_day_is_cached_with_unknown_volume(tmp_path, empty_report):
+    from thetadata.errors import NoDataFoundError
+    _cache_empty_prior_day(tmp_path)  # the prior day had no data (e.g. XLF 2016-09-19)
+    c = _client(eod=raw_eod([]))
+    if empty_report == "no_data":
+        c.option_history_eod.side_effect = NoDataFoundError("none")
+    res = _fetch(c, tmp_path)
+    assert res.status == "fetched"
+    df = pd.read_parquet(fetch_options.cache_path(tmp_path, "XLE", DAY))
+    assert len(df) > 0 and df["prev_day_volume"].isna().all()
+    assert fetch_options.read_failures(tmp_path, "XLE").empty
+    assert _fetch(_client(), tmp_path).status == "cached"  # no retry needed
+
+
+def test_transient_eod_failures_stay_retryable_even_when_prior_day_is_cached_with_data(tmp_path):
+    fetch_options.fetch_day(_client(), "XLE", dt.date(2020, 1, 2), CAL, tmp_path, retries=1,
+                            backoff=0, sleep=lambda s: None)  # prior day cached with quotes
+    c = _client()
+    c.option_history_eod.side_effect = RuntimeError("deadline")
+    assert _fetch(c, tmp_path).status == "failed"
+    assert not fetch_options.cache_path(tmp_path, "XLE", DAY).exists()
+    assert _fetch(_client(eod=raw_eod([])), tmp_path).status == "failed"  # empty, prior had data
+    assert _fetch(_client(), tmp_path).status == "fetched"
+
+
+def test_transient_eod_error_is_not_cached_as_unknown_even_after_a_no_data_prior_day(tmp_path):
+    _cache_empty_prior_day(tmp_path)
+    c = _client()
+    c.option_history_eod.side_effect = RuntimeError("deadline")  # a real error, not an empty report
+    assert _fetch(c, tmp_path).status == "failed"
+    assert not fetch_options.cache_path(tmp_path, "XLE", DAY).exists()
+
+
 def test_prior_day_eod_max_dte_is_widened_by_calendar_gap(tmp_path):
     c = _client()
     _fetch(c, tmp_path)  # Friday 2020-01-03, prior trading day Thursday: gap 1

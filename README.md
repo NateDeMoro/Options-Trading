@@ -15,8 +15,9 @@ No number in this README comes from a backtest.
 
 On the equal-capital portfolio of XLE, XLF and XLK, selling a straddle only when the band z-score
 is above 1 has a higher Sharpe ratio than always selling, after bid/ask fills and costs, from the
-first date with a defined signal to 2024-07-01 (every variant in the sweep is scored from one
-common start date, the latest first-entry date across variants). Two tests, each answering one
+a fixed start date to 2024-07-01 (`PRIMARY_SAMPLE_START` in `vrp/config.py`: the first option day
+plus the longest signal warm-up in the registered grid, set before results; every variant in the
+sweep and the primary are scored from it, so adding a variant cannot move the sample). Two tests, each answering one
 question, and then one holdout check (dates from 2024-07-01):
 
 1. **Is the filter better than always-selling?** A one-sided paired stationary block bootstrap of
@@ -24,7 +25,12 @@ question, and then one holdout check (dates from 2024-07-01):
    confidence bound.
 2. **Does the filter's own Sharpe survive the number of variants tried?** The deflated Sharpe applied
    to the filtered strategy's daily excess-return Sharpe, with the trial count and the cross-trial
-   Sharpe variance taken from the registry's filtered Sharpe ratios.
+   Sharpe variance taken from the registry's filtered Sharpe ratios. Read it as "does a short-vol
+   strategy's Sharpe survive multiple testing": every variant sells volatility, so their Sharpe
+   ratios are centred above zero and a value near 1 largely reflects the variance premium, not
+   filter skill. The paired bootstrap (test 1) is the test of the filter against always-sell.
+   The deflated Sharpe errors out rather than defaulting if fewer than two variants have a
+   filtered Sharpe in the registry.
 
 SPY and each single ticker are secondary results.
 
@@ -129,6 +135,9 @@ Pending real-data runs (grid table `robustness_grid.csv`, crisis table `crisis_w
 - **Hindsight inputs**: the dividend schedule is read past the holdout when backing out the spot
   near the cutoff (distribution calendars are published in advance); the spot falls back to the
   forward plus dividends when no clean expiry exists.
+- **Model marks**: a leg with no usable quote is marked at the expiry's ATM IV, which ignores
+  skew, and a pre-corporate-action close on an unusable quote fills at the model mark with no
+  spread (3 action days), so exit costs there are slightly optimistic and marks carry small noise.
 - **Costs**: fills at the bid/ask snapshot quote assume the whole size trades at the quote;
   fractional contracts are used for sizing. Real slippage on larger size would be worse.
 - **Margin**: the CBOE-style requirement can exceed the capital base; peak margin is reported and

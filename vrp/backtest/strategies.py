@@ -5,7 +5,9 @@ frame (date, ticker, signal) so they share the same eligible days (signal define
 random-sell are compared with the filter over those days only. Random-sell draws, per ticker and
 without replacement from a seeded generator, as many eligible days as the filter actually entered
 (positions opened after skips, passed as `entries`); without that it falls back to the filter's
-signal count.
+signal count. Draws come only from days the engine would really enter (`enterable`: ticker -> days
+an always-sell run opened a position), so no draw is later skipped and realized random entries
+equal the filter's.
 """
 import zlib
 
@@ -63,12 +65,18 @@ class RandomSell(Strategy):
 
     entries: ticker -> positions the filter really opened (after skipped days); without it the
     count is the number of days the signal fired, which overstates the filter's exposure.
+    enterable: ticker -> days a position really opens when asked (no snapshot, selection, IV or
+    corporate-action skip); the draw pool is the eligible days in it. Without it, every eligible day.
     """
 
-    def __init__(self, frame: pd.DataFrame, seed: int, entries: dict | None = None):
+    def __init__(self, frame: pd.DataFrame, seed: int, entries: dict | None = None,
+                 enterable: dict | None = None):
         self.days = {}
         for t, g in frame.groupby("ticker"):
-            elig = g.loc[g["eligible"], "date"].sort_values().to_numpy()
+            pool = g.loc[g["eligible"], "date"]
+            if enterable is not None:
+                pool = pool[pool.isin(list(enterable.get(t, ())))]
+            elig = pool.sort_values().to_numpy()
             if len(elig) == 0:
                 self.days[t] = set()
                 continue
