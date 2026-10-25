@@ -4,6 +4,7 @@ Open when changing what is downloaded, retry/cache behaviour, or the local filte
 calls for options live here.
 """
 import datetime as dt
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -17,6 +18,9 @@ from vrp.data.calendar import TradingCalendar
 from vrp.data.schema import attach_prev_volume
 
 
+_FAILURES_LOCK = threading.Lock()
+
+
 @dataclass
 class FetchResult:
     day: dt.date
@@ -25,14 +29,17 @@ class FetchResult:
 
 
 def cache_path(cache_dir: Path, ticker: str, day: dt.date) -> Path:
+    """Use when locating the cached raw parquet for one ticker-day."""
     return Path(cache_dir) / ticker / f"{day.year}" / f"{day.isoformat()}.parquet"
 
 
 def failures_path(cache_dir: Path, ticker: str) -> Path:
+    """Use when locating the per-ticker failures.csv written by fetch_day."""
     return Path(cache_dir) / ticker / "failures.csv"
 
 
 def read_failures(cache_dir: Path, ticker: str) -> pd.DataFrame:
+    """Use when listing days that failed to download so they can be retried."""
     p = failures_path(cache_dir, ticker)
     if not p.exists():
         return pd.DataFrame(columns=["day", "error"])
@@ -43,8 +50,9 @@ def _record_failure(cache_dir: Path, ticker: str, day: dt.date, error: str) -> N
     p = failures_path(cache_dir, ticker)
     p.parent.mkdir(parents=True, exist_ok=True)
     new = pd.DataFrame([{"day": day.isoformat(), "error": error}])
-    old = read_failures(cache_dir, ticker)
-    pd.concat([old[old["day"] != day.isoformat()], new]).to_csv(p, index=False)
+    with _FAILURES_LOCK:  # fetch_range runs worker threads; read-modify-write must not interleave
+        old = read_failures(cache_dir, ticker)
+        pd.concat([old[old["day"] != day.isoformat()], new]).to_csv(p, index=False)
 
 
 def moneyness_filter(df: pd.DataFrame, window: float = config.MONEYNESS_WINDOW) -> pd.DataFrame:
@@ -72,7 +80,7 @@ def moneyness_filter(df: pd.DataFrame, window: float = config.MONEYNESS_WINDOW) 
 
 def _with_retries(fn, retries: int, backoff: float, sleep):
     last = None
-    for attempt in range(retries):
+    for attempt in range(max(retries, 1)):
         try:
             return fn()
         except NoDataFoundError:

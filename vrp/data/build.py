@@ -20,6 +20,7 @@ from vrp.data.calendar import TradingCalendar
 class BuildResult:
     summary: pd.DataFrame
     missing: pd.DataFrame
+    ticker: str = ""
 
 
 def build_ticker(ticker: str, start: dt.date, end: dt.date, cal: TradingCalendar, rates,
@@ -41,7 +42,7 @@ def build_ticker(ticker: str, start: dt.date, end: dt.date, cal: TradingCalendar
     chains_dir.mkdir(parents=True, exist_ok=True)
     flagged.to_parquet(chains_dir / f"{ticker}.parquet")
     missing = quality.coverage_check(chain, cal.trading_days(start, end), ticker)
-    return BuildResult(quality.summarize(flagged), missing)
+    return BuildResult(quality.summarize(flagged), missing, ticker)
 
 
 def write_reports(result: BuildResult, quality_path: Path = config.QUALITY_REPORT,
@@ -50,15 +51,15 @@ def write_reports(result: BuildResult, quality_path: Path = config.QUALITY_REPOR
     for df, path in ((result.summary, quality_path), (result.missing, coverage_path)):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists() and not df.empty:
+        if path.exists():
             old = pd.read_csv(path)
-            df = pd.concat([old[~old["ticker"].isin(df["ticker"].unique())], df], ignore_index=True)
-        elif path.exists() and df.empty:
-            df = pd.read_csv(path)
+            drop = set(df["ticker"]) | ({result.ticker} if result.ticker else set())
+            df = pd.concat([old[~old["ticker"].isin(drop)], df], ignore_index=True)
         df.to_csv(path, index=False)
 
 
 def main(argv=None) -> None:
+    """Use when running phase 1 from the command line (see module docstring for flags)."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tickers", nargs="+", default=config.TICKERS)
     ap.add_argument("--start", type=dt.date.fromisoformat, default=config.OPTION_START)

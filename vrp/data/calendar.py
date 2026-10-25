@@ -31,6 +31,7 @@ class TradingCalendar:
 
     @classmethod
     def from_frames(cls, frames) -> "TradingCalendar":
+        """Use when building a calendar from already-loaded market-holiday frames (tests, offline)."""
         full, early = set(), {}
         for f in frames:
             for _, r in f.iterrows():
@@ -47,9 +48,11 @@ class TradingCalendar:
         return cls.from_frames([load_year(client, y, cache_dir) for y in range(start_year, end_year + 1)])
 
     def is_trading_day(self, d: dt.date) -> bool:
+        """Use when checking whether a date is a weekday that is not a full close."""
         return d.weekday() < 5 and d not in self.full_closes
 
     def trading_days(self, start: dt.date, end: dt.date) -> list:
+        """Use when listing trading days in an inclusive date range."""
         out, d = [], start
         while d <= end:
             if self.is_trading_day(d):
@@ -58,6 +61,7 @@ class TradingCalendar:
         return out
 
     def previous_trading_day(self, d: dt.date) -> dt.date:
+        """Use when you need the trading day strictly before d (e.g. prior-day volume)."""
         d -= dt.timedelta(days=1)
         while not self.is_trading_day(d):
             d -= dt.timedelta(days=1)

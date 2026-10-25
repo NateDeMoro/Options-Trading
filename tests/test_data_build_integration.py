@@ -68,3 +68,13 @@ def test_live_one_xle_day_through_normalize(tmp_path):
     out = schema.normalize_thetadata(raw, "XLE", day)
     assert not out.empty and out["dte"].max() <= 60
     assert (out["quote_time"].dt.hour == 15).mean() > 0.9 or out["quote_time"].dt.hour.max() <= 15
+
+
+def test_rerun_with_no_missing_days_clears_old_coverage_rows(tmp_path):
+    q, m = tmp_path / "q.csv", tmp_path / "m.csv"
+    a = build.BuildResult(pd.DataFrame({"ticker": ["XLE"], "year": [2020]}),
+                          pd.DataFrame({"ticker": ["XLE"], "date": [pd.Timestamp("2020-01-03")]}), "XLE")
+    build.write_reports(a, q, m)
+    fixed = build.BuildResult(a.summary, pd.DataFrame({"ticker": [], "date": []}), "XLE")
+    build.write_reports(fixed, q, m)
+    assert pd.read_csv(m).empty
