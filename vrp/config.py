@@ -83,6 +83,7 @@ CHAINS = PROCESSED / "chains"
 QUALITY_REPORT = PROCESSED / "quality_report.csv"
 COVERAGE_REPORT = PROCESSED / "coverage_missing.csv"
 RESULTS = DATA / "results"
+PROGRESS_LOG = RESULTS / "progress.log"  # appended by the backtest CLIs, one line per replay / sweep spec
 
 # Phase 2: vol model and signal
 TRADING_DAYS = 252  # annualization for realized vol
@@ -146,3 +147,8 @@ DIRTY_IGNORE_UNTRACKED = ("figures/", "data/")
 # step of zero in either direction (near-copies of the filter). Systematic, so no seeds.
 BASELINE_SHIFT_STEP = 21
 BASELINE_STRATEGIES = ("random_common",)  # the per-ticker shift ("random") is biased (finding #66)
+
+# Backtest replays run in a process pool: each worker holds every ticker's chains (about 1.5 GB), so
+# 5 workers fit in 16 GB of RAM. 0 or 1 = serial in-process (tests set 0 in tests/conftest.py).
+BACKTEST_WORKERS = 5
+BACKTEST_PROGRESS = False  # True makes build.run / run_sweep log progress; the CLIs turn it on

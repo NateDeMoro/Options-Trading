@@ -372,7 +372,10 @@ def main(argv=None) -> None:
                     help="with --freeze: replace an existing freeze record or freeze although a holdout "
                          "result exists (deliberate, recorded as refrozen_at; never needed normally)")
     ap.add_argument("--run-holdout", action="store_true", help="evaluate the frozen spec once")
+    ap.add_argument("--workers", type=int, default=config.BACKTEST_WORKERS,
+                    help="backtest replay processes (each holds every ticker's chains, ~1.5 GB); 0 or 1 = serial")
     a = ap.parse_args(argv)
+    config.BACKTEST_WORKERS, config.BACKTEST_PROGRESS = a.workers, True
     stages = ["data", "vol", "analysis"]  # the backtest runs inside the analysis stage
     start = stages.index(a.from_stage)
     if start <= 0:

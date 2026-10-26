@@ -9,11 +9,16 @@ total minus the T-bill return on the capital base); the COMBINED rows sum the eq
 XLE, XLF, XLK portfolio.
 """
 import argparse
+import atexit
+import multiprocessing
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import pandas as pd
 
-from vrp import config
+from vrp import config, progress
 from vrp.backtest import strategies
 from vrp.backtest.costs import CostModel
 from vrp.backtest.engine import DatedView, Engine, EngineParams
@@ -83,13 +88,91 @@ def combine(daily: pd.DataFrame, tickers, capital: float) -> pd.DataFrame:
     return g
 
 
+def _entry_days(daily) -> set:
+    return set(daily.loc[daily["n_entries"] > 0, "date"])
+
+
+def _load_inputs(tickers, chains_dir, underlying_dir, rates_path, holdout) -> dict:
+    """Use to load what every replay reads (the dated view, rates and per-ticker first chain day)."""
+    chains, ohlc = {}, {}
+    for t in tickers:
+        chains[t] = pd.read_parquet(Path(chains_dir) / f"{t}.parquet",
+                                    filters=[("date", "<", pd.Timestamp(holdout))])
+        ohlc[t] = read_cached(Path(underlying_dir) / f"{t}.parquet")  # as-traded dividends
+    return {"view": DatedView(chains, ohlc, holdout=holdout), "rates": load_rates(rates_path),
+            "first": {t: chains[t]["date"].min() for t in tickers},
+            "index": {t: ohlc[t].index for t in tickers}, "holdout": pd.Timestamp(holdout)}
+
+
+def _make_strategy(desc: tuple, frame: pd.DataFrame):
+    """Use to build a strategy from its picklable description inside whichever process replays it."""
+    kind = desc[0]
+    if kind == "always":
+        return strategies.AlwaysSell(frame)
+    if kind == "filtered":
+        return strategies.Filtered(frame)
+    _, seed, common, shift, pattern, enterable = desc
+    return strategies.ShiftedSell(frame, seed, pattern, enterable, common=common, shift=shift)
+
+
+_WORKER: dict = {}  # per-process inputs, set once by the pool initializer
+
+
+def _init_worker(args: tuple) -> None:
+    _WORKER.update(_load_inputs(*args))
+
+
+def _replay(job: dict, inputs: dict | None = None):
+    """Use to run one (strategy run, ticker) replay; returns (daily, positions, skips, seconds)."""
+    t0 = time.monotonic()
+    inp = _WORKER if inputs is None else inputs
+    t = job["ticker"]
+    first = inp["first"][t] if job["start"] is None else max(pd.Timestamp(job["start"]), inp["first"][t])
+    days = [d for d in inp["index"][t] if d >= first and d < inp["holdout"]]
+    eng = Engine(inp["view"], inp["rates"], _make_strategy(job["strategy"], job["frame"]), job["params"])
+    res = eng.run(t, days)
+    return res.daily, res.positions, res.skips, time.monotonic() - t0
+
+
+_POOL: dict = {"key": None, "pool": None}
+
+
+def shutdown_pool() -> None:
+    """Use to stop the cached replay pool (tests; it also stops at interpreter exit)."""
+    pool, _POOL["pool"], _POOL["key"] = _POOL["pool"], None, None
+    if pool is not None:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+atexit.register(shutdown_pool)
+
+
+def _get_pool(workers: int, init_args: tuple) -> ProcessPoolExecutor:
+    """Use for the replay pool: one pool is reused across calls with the same inputs (the sweep calls
+    run 25 times), so each worker loads the chains once. Start method `spawn`: the workers load their
+    own data, so nothing is inherited, and forking a process that holds pandas/BLAS threads is unsafe
+    on macOS (spawn is also its default). The key includes the input files' mtimes."""
+    tickers, chains_dir, underlying_dir, rates_path, holdout = init_args
+    files = ([Path(chains_dir) / f"{t}.parquet" for t in tickers]
+             + [Path(underlying_dir) / f"{t}.parquet" for t in tickers] + [Path(rates_path)])
+    key = (workers, tuple(tickers), str(chains_dir), str(underlying_dir), str(rates_path), str(holdout),
+           tuple(f.stat().st_mtime_ns for f in files))
+    if _POOL["key"] != key:
+        shutdown_pool()
+        _POOL["pool"] = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                                            initializer=_init_worker, initargs=(init_args,))
+        _POOL["key"] = key
+    return _POOL["pool"]
+
+
 def run(tickers=config.TICKERS, strategy_names=("always", "filtered"), costs: CostModel | None = None,
         variant="band_z", threshold=1.0, n_random=20, hedge_every=1, capital=config.CAPITAL_PER_TICKER,
         sizing="fixed", shift_step: int | None = None,
         holdout=config.HOLDOUT_START, start=None, chains_dir=config.CHAINS, underlying_dir=config.RAW_UNDERLYING,
         rates_path=config.RAW_RATES, forecasts_path=config.FORECASTS, iv30_path=config.IV30,
         calendar: TradingCalendar | None = None, out_daily=config.DAILY_PNL,
-        out_positions=config.POSITIONS, out_skips=config.SKIPPED_DAYS):
+        out_positions=config.POSITIONS, out_skips=config.SKIPPED_DAYS, workers: int | None = None,
+        progress_on: bool | None = None, progress_log=None):
     """Use to run phase 3 from the on-disk phase 1-2 outputs; returns (daily, positions, skips).
 
     `start`: first simulated day (default: the first chain day). The holdout run sets it to
@@ -99,78 +182,96 @@ def run(tickers=config.TICKERS, strategy_names=("always", "filtered"), costs: Co
     "random_common" (one shift across tickers) take n_random seeds each. With `shift_step`,
     "random_common" instead runs one baseline per systematic shift (every `shift_step` eligible
     days, see strategies.systematic_shifts) and n_random is ignored for it.
+
+    Each (strategy run, ticker) replay is independent, so they run in a process pool of `workers`
+    (default config.BACKTEST_WORKERS; 0 or 1 = serial in-process). Always-sell and filtered replay
+    first (the shifted baselines need the filter's entry days and always-sell's enterable days),
+    then every baseline. Results are assembled in the serial order, so the output is identical either
+    way. With `progress_on` (default config.BACKTEST_PROGRESS) each finished replay logs a line.
     """
     costs = costs or CostModel.bidask()
     calendar = calendar or load_cached_calendar()
-    rates = load_rates(rates_path)
     sigtab = signal_table(pd.read_parquet(forecasts_path), pd.read_parquet(iv30_path), calendar)
     sigs = sigtab.assign(signal=sigtab[variant])[["date", "ticker", "signal"]]
     frame = strategies.signal_frame(sigs, threshold)
-    chains, ohlc = {}, {}
-    for t in tickers:
-        chains[t] = pd.read_parquet(Path(chains_dir) / f"{t}.parquet",
-                                    filters=[("date", "<", pd.Timestamp(holdout))])
-        ohlc[t] = read_cached(Path(underlying_dir) / f"{t}.parquet")  # as-traded dividends
-    view = DatedView(chains, ohlc, holdout=holdout)
+    workers = config.BACKTEST_WORKERS if workers is None else workers
+    init_args = (tuple(tickers), chains_dir, underlying_dir, rates_path, holdout)
+    parallel = workers > 1
+    inputs = None if parallel else _load_inputs(*init_args)
     filtered_days: dict = {}  # ticker -> days the filter really entered (the shifted baselines' pattern)
     enterable: dict = {}  # ticker -> days an always-sell run really opens a position (baseline's pool)
+    params = EngineParams(capital=capital, costs=costs, hedge_every=hedge_every, sizing=sizing)
 
-    def new_params() -> EngineParams:
-        return EngineParams(capital=capital, costs=costs, hedge_every=hedge_every, sizing=sizing)
-
-    def ensure_random_inputs() -> tuple[dict, dict]:
-        """Run quiet passes for whichever of the filter's entry days and the enterable days
-        this run has not produced yet."""
-        if not filtered_days:
-            eng = Engine(view, rates, strategies.Filtered(frame), new_params())
-            for t in tickers:
-                filtered_days[t] = _entry_days(eng.run(t, _run_days(t)).daily)
-        if not enterable:
-            eng = Engine(view, rates, strategies.AlwaysSell(frame), new_params())
-            for t in tickers:
-                enterable[t] = _entry_days(eng.run(t, _run_days(t)).daily)
-        return filtered_days, enterable
-
-    def _entry_days(daily) -> set:
-        return set(daily.loc[daily["n_entries"] > 0, "date"])
-
-    def _run_days(t):
-        first = chains[t]["date"].min() if start is None else max(pd.Timestamp(start), chains[t]["date"].min())
-        return [d for d in ohlc[t].index if d >= first and d < pd.Timestamp(holdout)]
-
+    # (name, params extra, strategy description; baselines get their patterns once stage 1 is done)
     runs = []
     if "always" in strategy_names:
-        runs.append(("always", "", lambda: strategies.AlwaysSell(frame)))
+        runs.append(("always", "", ("always",)))
     if "filtered" in strategy_names:
-        runs.append(("filtered", f"{variant}>{threshold}", lambda: strategies.Filtered(frame)))
+        runs.append(("filtered", f"{variant}>{threshold}", ("filtered",)))
     for name, common in (("random", False), ("random_common", True)):
         if name not in strategy_names:
             continue
         if common and shift_step:
             shifts = strategies.systematic_shifts(strategies.eligible_union_size(frame), shift_step)
-            runs += [(name, f"{variant}>{threshold}|seed=shift{k}",
-                      lambda k=k: strategies.ShiftedSell(frame, 0, *ensure_random_inputs(), common=True,
-                                                         shift=k))
-                     for k in shifts]
+            runs += [(name, f"{variant}>{threshold}|seed=shift{k}", ("shifted", 0, True, k)) for k in shifts]
         else:
-            runs += [(name, f"{variant}>{threshold}|seed={s}",
-                      lambda s=s, c=common: strategies.ShiftedSell(frame, s, *ensure_random_inputs(), common=c))
+            runs += [(name, f"{variant}>{threshold}|seed={s}", ("shifted", s, common, None))
                      for s in range(n_random)]
+    # stage 1: the runs whose entry days the baselines read (quiet when not requested)
+    base = [r for r in runs if r[0] in ("always", "filtered")]
+    shifted = [r for r in runs if r[0] not in ("always", "filtered")]
+    quiet = []
+    if shifted:
+        quiet = [(n, "", (n,)) for n in ("filtered", "always") if not any(r[0] == n for r in base)]
+    stage1 = [(r, False) for r in base] + [(r, True) for r in quiet]
+    total = (len(stage1) + len(shifted)) * len(tickers)
+    counter = progress.Counter(total, progress.enabled(progress_on), progress_log)
+
+    def execute(batch):
+        """batch: [(run, quiet)] -> {(index in batch, ticker): (daily, positions, skips)}."""
+        jobs = [(i, t, {"strategy": run[2], "ticker": t, "frame": frame, "params": params, "start": start})
+                for i, (run, _) in enumerate(batch) for t in tickers]
+        out = {}
+        if not parallel:
+            for i, t, job in jobs:
+                d, p, k, secs = _replay(job, inputs)
+                counter.tick(batch[i][0][0], batch[i][0][1], t, secs, batch[i][1])
+                out[(i, t)] = (d, p, k)
+            return out
+        pool = _get_pool(workers, init_args)
+        futs = {pool.submit(_replay, job): (i, t)
+                for i, t, job in sorted(jobs, key=lambda j: j[1] != "SPY")}  # slowest ticker first
+        try:
+            for f in as_completed(futs):
+                i, t = futs[f]
+                d, p, k, secs = f.result()
+                counter.tick(batch[i][0][0], batch[i][0][1], t, secs, batch[i][1])
+                out[(i, t)] = (d, p, k)
+        except BrokenProcessPool:
+            shutdown_pool()
+            raise
+        return out
+
+    res1 = execute(stage1)
+    for i, ((name, _, _), _) in enumerate(stage1):
+        for t in tickers:
+            if name == "filtered":
+                filtered_days[t] = _entry_days(res1[(i, t)][0])
+            else:
+                enterable[t] = _entry_days(res1[(i, t)][0])
+    batch2 = [((n, x, ("shifted", d[1], d[2], d[3], filtered_days, enterable)), False) for n, x, d in shifted]
+    res2 = execute(batch2)
+    done = [(r, res1, i) for i, (r, q) in enumerate(stage1) if not q] + \
+        [(r, res2, i) for i, (r, _) in enumerate(batch2)]  # serial order: always, filtered, baselines
     daily, positions, skips = [], [], []
-    for name, extra, make in runs:
-        strat = make()
+    for (name, extra, _), res, i in done:
         pid = params_id(costs, hedge_every, extra, sizing)
-        eng = Engine(view, rates, strat, new_params())
         per_ticker = []
         for t in tickers:
-            res = eng.run(t, _run_days(t))
-            if name == "filtered":
-                filtered_days[t] = _entry_days(res.daily)
-            if name == "always":
-                enterable[t] = _entry_days(res.daily)
-            per_ticker.append(res.daily)
-            positions.append(attach_entry_band_z(res.positions, sigtab).assign(strategy=name, params=pid))
-            skips.append(res.skips.assign(strategy=name, params=pid))
+            d, p, k = res[(i, t)]
+            per_ticker.append(d)
+            positions.append(attach_entry_band_z(p, sigtab).assign(strategy=name, params=pid))
+            skips.append(k.assign(strategy=name, params=pid))
         d = pd.concat(per_ticker, ignore_index=True)
         d = pd.concat([d, combine(d, [t for t in config.COMBINED_TICKERS if t in tickers], capital)],
                       ignore_index=True)
@@ -202,7 +303,10 @@ def main(argv=None) -> None:
     ap.add_argument("--threshold", type=float, default=1.0)
     ap.add_argument("--n-random", type=int, default=20)
     ap.add_argument("--hedge-every", type=int, default=1, help="1 daily, 5 weekly")
+    ap.add_argument("--workers", type=int, default=config.BACKTEST_WORKERS,
+                    help="replay processes (each holds every ticker's chains, ~1.5 GB); 0 or 1 = serial")
     a = ap.parse_args(argv)
+    config.BACKTEST_WORKERS, config.BACKTEST_PROGRESS = a.workers, True
     z = 0.0 if a.zero_costs else 1.0
     costs = CostModel(a.fill, a.fill_fraction, z * a.commission, z * a.hedge_spread,
                       z * a.hedge_commission, z * a.option_fee)
