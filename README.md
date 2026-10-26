@@ -68,8 +68,9 @@ regression for each ticker and for SPY alone.
   sells volatility, so a value near 1 largely reflects the variance premium.
 - The filter's rank among the shifted-pattern baselines (Sharpe and final return), with the
   common-shift baseline as the reference (one shift across tickers keeps the filter's cross-ticker
-  clustering); the per-ticker shift is secondary because it breaks that clustering and ranks a
-  no-skill filter near 40% in simulation.
+  clustering). The full run uses systematic shifts, one every 21 trading days (about 90 baselines,
+  skipping shifts within a month of zero, which are near-copies of the filter); the per-ticker shift
+  is not run because it breaks that clustering and ranks a no-skill filter near 40% in simulation.
 
 **Holdout** (dates from 2024-07-01): the headline metrics and the alpha regression computed once on
 the holdout, reported descriptively (sign and size, with stated low power: the holdout is a single
@@ -142,7 +143,8 @@ straddle fails the flags is skipped and logged.
    and a no-skill baseline: circular shifts of the filter's own entry pattern (so it keeps the
    filter's clustering in time and its entry count), per ticker ("random") and with one common
    shift across tickers ("random_common", which keeps cross-ticker timing), restricted to days
-   always-sell actually entered; many seeded draws. The combined portfolio divides each day's P&L
+   always-sell actually entered. The full run uses the common shift only, slid by every 21 trading
+   days (systematic, no seeds); the per-ticker shift remains available but is not run. The combined portfolio divides each day's P&L
    by the capital of the tickers present that day.
 5. **Metrics** (`vrp/analysis/metrics.py`): return on a fixed capital base, annualized return and
    volatility, Sharpe, maximum drawdown and its duration, worst day/week/month, 5% CVaR, skew,

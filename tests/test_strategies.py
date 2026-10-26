@@ -90,3 +90,23 @@ def test_common_shift_moves_every_ticker_by_the_same_amount_per_ticker_does_not(
     assert common.days["XLE"] == common.days["XLF"] and common.days["XLE"]  # cross-ticker timing kept
     split = [strategies.ShiftedSell(f, seed=s, pattern=pattern) for s in range(8)]
     assert any(x.days["XLE"] != x.days["XLF"] for x in split)  # independent shifts per ticker
+
+
+def test_systematic_shifts_are_evenly_spaced_and_skip_near_copies():
+    assert strategies.systematic_shifts(100, 21) == [21, 42, 63]  # 84 is within 21 of a full circle
+    assert strategies.systematic_shifts(1900, 21)[:2] == [21, 42]
+    assert max(strategies.systematic_shifts(1900, 21)) <= 1900 - 21
+    assert strategies.systematic_shifts(30, 21) == []  # too short for any distinct shift
+    assert strategies.systematic_shifts(100, 0) == []
+
+
+def test_explicit_common_shift_moves_the_pattern_by_exactly_that_many_eligible_days():
+    f = strategies.signal_frame(_two_tickers(), 0.5)
+    axis = np.sort(f.loc[f["eligible"], "date"].unique())
+    held = {pd.Timestamp(axis[2]), pd.Timestamp(axis[5])}
+    a = strategies.ShiftedSell(f, seed=0, pattern={"XLE": held, "XLF": held}, common=True, shift=3)
+    want = {pd.Timestamp(axis[5]), pd.Timestamp(axis[8])}
+    assert a.days["XLE"] == want and a.days["XLF"] == want
+    b = strategies.ShiftedSell(f, seed=99, pattern={"XLE": held, "XLF": held}, common=True, shift=3)
+    assert b.days == a.days  # the seed is ignored when the shift is given
+    assert strategies.eligible_union_size(f) == len(axis)

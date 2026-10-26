@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from tests.synthetic import chains_for_path, flat_ohlc
-from vrp.backtest import build
+from vrp.backtest import build, strategies
 from vrp.backtest.costs import CostModel
 from vrp.data.calendar import TradingCalendar
 
@@ -148,3 +148,19 @@ def test_entry_band_z_equals_the_signal_tables_band_z_on_the_entry_date(tmp_path
     iv = {d: (0.20 if i % 2 else 0.17) for i, d in enumerate(ohlc.index)}
     expected = positions["entry_date"].map(lambda d: (iv[pd.Timestamp(d)] - 0.15) / 0.03)
     assert np.allclose(positions["entry_band_z"], expected)
+
+
+def test_systematic_common_shifts_run_one_baseline_per_monthly_shift(tmp_path):
+    ohlc = _write(tmp_path)
+    end = ohlc.index[-1] + pd.Timedelta(days=1)
+    daily, _, skips = _run(tmp_path, end, strategy_names=("filtered", "random_common"),
+                           costs=CostModel.free_mid(), n_random=99, shift_step=5)
+    r = daily[(daily["strategy"] == "random_common") & (daily["ticker"] == "COMBINED")]
+    labels = sorted(r["params"].unique())
+    sig = build.signal_table(pd.read_parquet(tmp_path / "forecasts.parquet"),
+                             pd.read_parquet(tmp_path / "iv30.parquet"), TradingCalendar(set(), {}))
+    n_days = strategies.eligible_union_size(strategies.signal_frame(sig.assign(signal=sig["band_z"]), 1.0))
+    want = strategies.systematic_shifts(n_days, 5)
+    assert len(labels) == len(want) and want  # one draw per shift; n_random is ignored
+    assert all("seed=shift" in p for p in labels)
+    assert not (skips["strategy"] == "random_common").any()

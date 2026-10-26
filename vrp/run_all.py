@@ -1,6 +1,6 @@
 """Run phases 1 to 4 end to end from cache, and the analysis stage on its own.
 
-Run: uv run python -m vrp.run_all [--from-stage data|vol|analysis] [--n-random 1000]
+Run: uv run python -m vrp.run_all [--from-stage data|vol|analysis] [--n-random 0|1]
      [--freeze] [--run-holdout]
 Pre-registered design (README "Hypothesis"): the headline is the filtered strategy on its own
 (filtered_headline.csv: total P&L, excess return, Sharpe vs T-bills by studentized block bootstrap,
@@ -297,14 +297,15 @@ def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch
     from vrp.backtest import build
 
     def run_fn(spec: Spec, n_random: int = 0) -> pd.DataFrame:
-        names = ("always", "filtered") + (RANDOM_STRATEGIES if n_random else ())
+        names = ("always", "filtered") + (config.BASELINE_STRATEGIES if n_random else ())
         canonical = spec == PRIMARY and n_random > 0 and tag == "pre"
         d = Path(scratch) / tag
         out = ({} if canonical or "out_daily" in paths else
                {"out_daily": d / "daily.parquet", "out_positions": d / "pos.parquet",
                 "out_skips": d / "skips.parquet"})
         daily, positions, _ = build.run(tickers, names, spec.cost_model(), spec.variant, spec.threshold,
-                                        n_random, spec.hedge_every, sizing=spec.sizing, holdout=holdout,
+                                        n_random, spec.hedge_every, sizing=spec.sizing,
+                                        shift_step=config.BASELINE_SHIFT_STEP, holdout=holdout,
                                         start=start, **paths, **out)
         cache[spec.id] = positions[positions["strategy"] == "always"]
         return daily
@@ -362,7 +363,9 @@ def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tickers", nargs="+", default=config.TICKERS)
     ap.add_argument("--from-stage", default="data", choices=["data", "vol", "analysis"])
-    ap.add_argument("--n-random", type=int, default=1000)
+    ap.add_argument("--n-random", type=int, default=1,
+                    help="0 skips the shifted-pattern baselines; any positive value runs the systematic "
+                         "monthly common shifts (config.BASELINE_SHIFT_STEP)")
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--freeze", action="store_true", help="lock the primary spec and registry")
     ap.add_argument("--force-refreeze", action="store_true",
