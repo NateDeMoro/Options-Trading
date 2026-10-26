@@ -244,6 +244,7 @@ class Engine:
         for i, t in enumerate(dates):
             day = self.view.for_day(t)
             divs = day.dividends(ticker)
+            sdivs = day.spot_dividends(ticker)  # same series as the spot: no OCC-adjusted specials
             interest = base_interest = 0.0
             if prev is not None:
                 days = (t - prev).days
@@ -253,7 +254,7 @@ class Engine:
                 bench += base_interest
                 cash += interest
             r = cash_mod.rate_on(self.rates, t)
-            st = _day_state(day.snapshot(ticker), t, r, day.spot_dividends(ticker))
+            st = _day_state(day.snapshot(ticker), t, r, sdivs)
             nxt = dates[i + 1] if i + 1 < len(dates) else None
             ex_today = [] if prev is None else list(divs[(divs.index > prev) & (divs.index <= t)])
             d_opt = d_hedge = d_cost = hedge_notional = option_notional = 0.0
@@ -292,7 +293,7 @@ class Engine:
                 model_marks += model
                 book(pos.mark(prices, ivs, st.spot))
                 if pos.legs["C"].open and nxt is not None:
-                    d_ex = divs[(divs.index > t) & (divs.index <= min(nxt, pos.expiration))]
+                    d_ex = sdivs[(sdivs.index > t) & (sdivs.index <= min(nxt, pos.expiration))]
                     if Straddle.call_assigned(st.spot, pos.strike, prices["C"], float(d_ex.sum())):
                         book(pos.assign_call(st.spot))
                         pos.call_assigned, pos.assigned_date = True, t

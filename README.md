@@ -40,25 +40,39 @@ one-sided at 5%.
    after `PRIMARY_SAMPLE_START` and settled or closed before `HOLDOUT_START`, regress each
    position's return on premium (position P&L excluding interest, divided by its entry straddle
    mid premium) on the entry-day band z-score as a continuous variable, pooled across XLE, XLF and
-   XLK with ticker fixed effects (`vrp/analysis/skill.py`). Inference is a block bootstrap over
+   XLK with ticker fixed effects (`vrp/analysis/skill.py`). **Pre-registered weights:** each ticker's
+   positions are weighted by 1 / (variance of that ticker's return on premium), estimated from that
+   ticker's own positions in the test sample (dispersion only, never the signal-return
+   relationship), so one noisy ticker cannot dominate the pooled slope; the weights are recomputed
+   inside every bootstrap resample, so their estimation is part of the sampling variation, and
+   the unweighted slope is reported beside the weighted one (`slope_unweighted`). Inference is a block bootstrap over
    entry dates (blocks of 63 entry dates, a pre-registered constant, `SKILL_BLOCK`: positions live about a
    month and volatility regimes persist, so shorter blocks understate the standard error; every
    position entered on a resampled date moves together, so same-day trades across tickers stay
    paired). The pre-holdout test refuses any position that settled or closed on or after
-   `HOLDOUT_START`. **The hypothesis passes if the
-   one-sided p-value for a positive slope is below 0.05.** Also reported: the slope's bootstrap
-   SE, the p-value at blocks of 21 and 126 (sensitivity only, never the decision), the effective number of independent observations, quintile sorts of return on premium by
-   band z-score (descriptive), the minimum detectable slope at 80% power, and the same regression
+   `HOLDOUT_START`. **The hypothesis passes if the one-sided p-value for a positive slope is
+   below 0.05 at BOTH the 63-date and the 126-date block** (a very persistent regime can make the
+   63-date block alone over-reject, about 9% against the nominal 5% in simulation). The p-value at
+   21 dates is reported as a sensitivity only and never decides. Also reported: the slope's
+   bootstrap SE and the effective number of independent observations (both approximate: the
+   bootstrap SE runs about 6-16% small in heavy tails, so the minimum detectable slope, effective n
+   and Sharpe intervals are optimistic; p-values at the zero boundary are not affected), quintile
+   sorts of return on premium by band z-score ranked within ticker (descriptive), the minimum
+   detectable slope at 80% power (approximate), and the same regression
    for SPY alone (secondary). Because the sample is always-sell's own trades, the filter's reduced
    time in the market cannot drive the result.
 
 Retained but relabelled: the filtered-minus-always Sharpe comparison (paired studentized
 bootstrap). It is a joint test of skill and exposure, uninformative when always-sell's Sharpe is
-near zero, and is not the pass/fail criterion.
+near zero, and is not the pass/fail criterion. The filter's rank among the shifted-pattern
+baselines uses the common-shift baseline as the reference (one shift across tickers keeps the
+filter's cross-ticker clustering; a no-skill filter ranks about 50%); the per-ticker shift is
+secondary because it breaks that clustering and ranks a no-skill filter near 40%.
 
 **Holdout** (dates from 2024-07-01): the same three answers computed once on positions entered on
 or after `HOLDOUT_START`, reported descriptively (sign and size, with stated low power: the
-holdout is a single short regime), not pass/fail. SPY and each single ticker are secondary.
+holdout is a single short regime), not pass/fail. The holdout summary and JSON headline the primary
+skill result; SPY and each single ticker are secondary.
 
 Power is low by design of the data (about 8 years, heavily overlapping positions): the report
 states the minimum detectable slope, so an honest null reads as "no detectable skill at this
@@ -92,8 +106,9 @@ straddle fails the flags is skipped and logged.
    put-call parity; the 15:45 spot is the median of the spots backed out of the forwards of the
    three nearest expiries with at least 7 calendar days to expiry (nearer expiries carry noisy
    early-exercise premium). A forward that crosses an ex-dividend date gets the present value of
-   the dividend added back, estimated as the last regular dividend already paid as of that day
-   (never the amount realized later). Options and hedge are valued at the same instant. 30-day constant-maturity ATM IV by total-variance interpolation in
+   the dividend added back, estimated as the median of the last four regular dividends already
+   paid as of that day (OCC-adjusted specials excluded; never the amount realized later). The
+   early-assignment check reads the same dividend series. Options and hedge are valued at the same instant. 30-day constant-maturity ATM IV by total-variance interpolation in
    trading-day time (holiday-aware calendar), so a weekend does not count as variance-bearing time.
    An unscheduled closure (2018-12-05, 2025-01-09) counts as a holiday only on snapshot dates on or
    after its announcement (`UNSCHEDULED_CLOSURES` in `vrp/config.py`).
@@ -147,11 +162,28 @@ straddle fails the flags is skipped and logged.
    of open legs priced by the model rather than a quote (in the March 2020 crash most legs on
    some tickers are model-marked, because strikes moved outside the downloaded +/-15% window, so
    crisis drawdown and CVaR rest largely on model prices). Every variant run is written to a
-   registry; freezing locks the chosen spec, the registry, the git commit, a hash of `vrp/config.py`,
-   a fingerprint of all Python sources under `vrp/` plus `pyproject.toml` and `uv.lock`, and the
-   grid. Both the freeze and the holdout refuse on a dirty tree or without git, and the holdout
-   refuses if the registry, the config hash or the source fingerprint changed; docs, notes and
-   tests may change after the freeze without voiding it.
+   registry with the hash of the sources that produced it; freezing locks the chosen spec, the
+   registry, the git commit, a hash of `vrp/config.py`, a fingerprint of all Python sources under
+   `vrp/` plus `pyproject.toml` and `uv.lock`, a hash of the processed inputs (chain, underlying and
+   rates files) and the grid. Both the freeze and the holdout refuse on a dirty tree or without git
+   (untracked generated files under `figures/` and `data/` do not count; tracked changes and
+   untracked files elsewhere, such as `vrp/`, do), and the holdout refuses if the registry, the
+   config hash, the source fingerprint or the inputs hash changed; docs, notes and tests may change
+   after the freeze without voiding it. The freeze refuses if any signal x threshold trial in the
+   registry came from different sources than the current ones, and refuses to overwrite an
+   existing freeze record, or to run once a holdout result exists, unless `--force-refreeze` is
+   passed (a deliberate override, recorded as `refrozen_at`). All data the holdout will read must
+   be in place before freezing, since any change to it voids the freeze.
+8. **Reporting conventions**: bootstrap resamples default to `n_boot` 2000 (`--n-boot`) with seed 0,
+   so tables reproduce exactly. The skill sample drops, before any test: positions still open,
+   positions without an entry band z-score (signal undefined), positions with a non-positive entry
+   premium or a non-finite return, and (pre-holdout) nothing silently past the cut: a position that
+   settles or closes on or after `HOLDOUT_START` raises instead of being dropped. A bootstrap
+   slope that is undefined (zero variance in a resample) is discarded and `n_boot` in the output
+   counts the draws kept. Raw level metrics (return, volatility, drawdown, worst periods, CVaR)
+   are labelled "at actual exposure" in the column names (`_at_actual_exposure`) and in the
+   drawdown figure; `random_final_rank.csv` gives the filter's final cumulative return and its
+   rank among the baseline draws.
 
 ## Results
 
@@ -193,7 +225,7 @@ Pending real-data runs (grid table `robustness_grid.csv`, crisis table `crisis_w
   shares at the close price, and an assigned call is bought back at intrinsic value with no fee.
 - **Hindsight inputs**: the dividend ex-dates are read past the holdout when backing out the spot
   near the cutoff (distribution calendars are published in advance), but the amounts are
-  estimated from the last dividend already paid. The spot falls back to the nearest expiry when
+  estimated from the median of the last four dividends already paid. The spot falls back to the nearest expiry when
   none is a week out.
 - **Model marks**: a leg with no usable quote is marked at the expiry's ATM IV, which ignores
   skew, and a pre-corporate-action close on an unusable quote fills at the model mark with no
@@ -220,7 +252,7 @@ uv run python -m vrp.data.build          # phase 1: download and clean (resumabl
 uv run python -m vrp.vol.build           # phase 2: IV, HAR forecasts, forecast evaluation
 uv run python -m vrp.backtest.build      # phase 3: one backtest (see --help for options)
 uv run python -m vrp.run_all             # phases 1-4: tables in data/results/tables, figures in figures/
-uv run python -m vrp.run_all --from-stage analysis --freeze          # lock the choices
+uv run python -m vrp.run_all --from-stage analysis --freeze          # lock the choices (add --force-refreeze only to deliberately replace a freeze)
 uv run python -m vrp.run_all --from-stage analysis --run-holdout     # the one holdout evaluation
 uv run pytest                            # offline tests (live ThetaData tests: -m live)
 ```

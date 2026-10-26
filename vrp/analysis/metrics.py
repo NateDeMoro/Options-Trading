@@ -128,3 +128,15 @@ def summarize(df: pd.DataFrame, capital: float, ret_col: str = "ret_excess",
         "margin_over_capital": bool(peak > 1.0),
         **({} if target_vol is None else vol_matched_tail(r.set_axis(pd.DatetimeIndex(d["date"])), target_vol)),
     }
+
+
+LEVEL_COLUMNS = ("total_return", "ann_return", "ann_vol", "max_drawdown", "worst_day", "worst_week",
+                 "worst_month", "cvar_5")  # raw level metrics: they scale with how much is held
+ACTUAL_EXPOSURE = "_at_actual_exposure"
+
+
+def label_actual_exposure(df: pd.DataFrame) -> pd.DataFrame:
+    """Use when writing a metrics table: suffix the raw level columns (LEVEL_COLUMNS) with
+    `_at_actual_exposure`, so no reader mistakes a part-time strategy's smaller drawdown for safety.
+    Ratios, counts, `mean_open` and the vm_* (volatility-matched) columns keep their names."""
+    return df.rename(columns={c: c + ACTUAL_EXPOSURE for c in LEVEL_COLUMNS if c in df.columns})

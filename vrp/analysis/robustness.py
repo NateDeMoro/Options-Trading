@@ -8,9 +8,13 @@ threshold variants count as trials (execution variants - fill, cost level, hedge
 spec and the primary are scored on one common sample (from the latest first-entry date across
 specs, or the fixed config.PRIMARY_SAMPLE_START), so Sharpe ratios, the heatmap and the trial variance compare like with like. `freeze` stores the registry digest
 with the chosen spec, the git commit, a hash of vrp/config.py, a fingerprint of all sources under
-vrp/ plus pyproject.toml and uv.lock, and the grid; it refuses on a dirty tree or without git. The
-holdout evaluation (inference.evaluate_holdout) refuses if the registry, the config hash or the
-source fingerprint changed afterwards, or the tree is dirty (docs, notes and tests may change). Pre-holdout only, except the post-holdout crisis windows which stay withheld
+vrp/ plus pyproject.toml and uv.lock, a hash of the processed inputs (chains, underlying and rates
+files) and the grid; it refuses on a dirty tree (untracked files under figures/ and data/ are
+ignored) or without git, if any trial entry in the registry was produced by different sources
+(each entry carries its source_hash), and if a freeze record or a holdout result already exists
+unless `force_refreeze` is passed. The holdout evaluation (inference.evaluate_holdout) refuses if the
+registry, the config hash, the source fingerprint or the inputs hash changed afterwards, or the tree
+is dirty (docs, notes and tests may change). Pre-holdout only, except the post-holdout crisis windows which stay withheld
 until the holdout has been run.
 """
 import hashlib
@@ -107,8 +111,9 @@ class Registry:
         self.entries = json.loads(self.path.read_text()) if self.path.exists() else []
 
     def record(self, spec: Spec, result: dict) -> None:
-        """Use after every variant run, including reruns; entries are never edited or dropped."""
-        self.entries.append({"id": spec.id, "spec": asdict(spec), **result})
+        """Use after every variant run, including reruns; entries are never edited or dropped. Each
+        entry carries the source_hash of the code that produced it (freeze checks it)."""
+        self.entries.append({"id": spec.id, "spec": asdict(spec), "source_hash": source_hash(), **result})
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.entries, indent=1, sort_keys=True))
 
@@ -137,6 +142,16 @@ class Registry:
                 "the registry is from old code or the grid was not run - re-run the sweep "
                 "(delete the old registry first)")
         return finite
+
+    def stale_source_ids(self) -> list:
+        """Use for the ids of signal x threshold trials (latest run each) whose entry was produced by
+        sources other than the current ones, or has no source_hash (an old-format entry)."""
+        now = source_hash()
+        latest = {}
+        for e in self.entries:
+            if spec_is_trial(e.get("spec", {})):
+                latest[e["id"]] = e
+        return sorted(i for i, e in latest.items() if e.get("source_hash") != now)
 
     def n_variants(self) -> int:
         """Use for the number of distinct variants tried (the N in the deflated Sharpe): every
@@ -168,10 +183,24 @@ def source_hash() -> str:
     return h.hexdigest()
 
 
+def is_dirty(status: str) -> bool:
+    """Use for the clean-tree check on `git status --porcelain --untracked-files=all` output: True
+    when any tracked file changed or any untracked file sits outside config.DIRTY_IGNORE_UNTRACKED
+    (generated figures/ and data/ outputs are ignored; untracked source such as vrp/ is not)."""
+    for line in status.splitlines():
+        if not line.strip():
+            continue
+        path = line[3:].strip().strip('"')
+        if line.startswith("??") and path.startswith(tuple(config.DIRTY_IGNORE_UNTRACKED)):
+            continue
+        return True
+    return False
+
+
 def provenance() -> dict:
     """Use for the audit trail of the code that produced a freeze: the git commit (recorded for
     reference only) and whether the working tree had uncommitted changes (None when git is
-    unavailable), the sha256 of vrp/config.py (every parameter that moves a result) and the
+    unavailable; untracked figures/ and data/ outputs do not count), the sha256 of vrp/config.py (every parameter that moves a result) and the
     source fingerprint of all of vrp/ plus the dependency files."""
     def git(*args):
         try:
@@ -179,11 +208,32 @@ def provenance() -> dict:
                                   check=True, timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             return None
-    commit, status = git("rev-parse", "HEAD"), git("status", "--porcelain")
+    commit, status = git("rev-parse", "HEAD"), git("status", "--porcelain", "--untracked-files=all")
     return {"git_commit": commit.strip() if commit else None,
-            "git_dirty": None if status is None else bool(status.strip()),
+            "git_dirty": None if status is None else is_dirty(status),
             "config_hash": hashlib.sha256((config.ROOT / "vrp" / "config.py").read_bytes()).hexdigest(),
             "source_hash": source_hash()}
+
+
+def inputs_hash(chains_dir=None, underlying_dir=None, rates_path=None) -> str:
+    """Use for the fingerprint of the processed data a result was computed from: sha256 over the
+    chain parquet files, the underlying parquet files and the rates file (name and bytes, sorted).
+    Defaults are the config paths. Everything the holdout will read (including any holdout-period
+    downloads) must be in place before freezing, since any change voids the freeze."""
+    chains = Path(config.CHAINS if chains_dir is None else chains_dir)
+    under = Path(config.RAW_UNDERLYING if underlying_dir is None else underlying_dir)
+    rates = Path(config.RAW_RATES if rates_path is None else rates_path)
+    files = [("chains", f) for f in sorted(chains.glob("*.parquet"))]
+    files += [("underlying", f) for f in sorted(under.glob("*.parquet"))]
+    files += [("rates", rates)] if rates.exists() else []
+    h = hashlib.sha256()
+    for kind, f in files:
+        h.update(f"{kind}/{f.name}".encode() + b"\0")
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
 
 
 def require_clean(info: dict, when: str) -> None:
@@ -203,27 +253,54 @@ def grid_description() -> dict:
 def check_provenance(rec: dict) -> None:
     """Use before the holdout run: raises HoldoutError unless git is available and the tree is clean,
     and the vrp/config.py hash and the source fingerprint match the frozen ones. Commits that only
-    touch docs, notes or tests do not void the holdout; a record without provenance is refused."""
+    touch docs, notes or tests do not void the holdout; a record without provenance is refused. The
+    hash of the processed inputs (inputs_hash) must match too."""
     frozen = rec.get("provenance")
     if not frozen:
         raise HoldoutError("the freeze record has no provenance (config hash, source hash); re-freeze")
     now = provenance()
     require_clean(now, "run the holdout")
+    if not rec.get("inputs_hash"):
+        raise HoldoutError("the freeze record has no inputs hash; re-freeze")
+    if rec["inputs_hash"] != inputs_hash():
+        raise HoldoutError("the processed inputs (chains, underlying, rates) changed after freezing; "
+                           "the holdout is void")
     for key, what in (("config_hash", "vrp/config.py hash"), ("source_hash", "vrp source fingerprint")):
         if frozen.get(key) != now[key]:
             raise HoldoutError(f"{what} changed after freezing ({frozen.get(key)} -> {now[key]}); "
                                "the holdout is void")
 
 
-def freeze(registry: Registry, spec: Spec, path, provenance_info: dict | None = None) -> dict:
-    """Use to lock the chosen spec, the registry state, the code (commit, dirty flag, config hash)
-    and the grid before the one holdout evaluation. Refuses on a dirty tree or without git."""
+def freeze(registry: Registry, spec: Spec, path, provenance_info: dict | None = None,
+           holdout_path=None, force_refreeze: bool = False) -> dict:
+    """Use to lock the chosen spec, the registry state, the code (commit, dirty flag, config hash),
+    the processed inputs (inputs_hash) and the grid before the one holdout evaluation.
+
+    Refuses on a dirty tree or without git; if any signal x threshold trial in the registry was
+    produced by different sources than the current ones; if a freeze record already exists at
+    `path`; or if a holdout result exists at `holdout_path`. `force_refreeze=True` (the CLI's
+    --force-refreeze) lifts the last two refusals only: re-freezing replaces the record and is
+    visible in `refrozen_at`.
+    """
     info = provenance_info or provenance()
     require_clean(info, "freeze")
+    if not force_refreeze:
+        if Path(path).exists():
+            raise HoldoutError(f"a freeze record already exists ({path}); pass force_refreeze "
+                               "(--force-refreeze) to replace it")
+        if holdout_path is not None and Path(holdout_path).exists():
+            raise HoldoutError(f"a holdout result exists ({holdout_path}); freezing now would "
+                               "follow the result - pass force_refreeze (--force-refreeze) to override")
+    stale = registry.stale_source_ids()
+    if stale:
+        raise HoldoutError(f"{len(stale)} registry trials were produced by different sources than the "
+                           f"current ones (e.g. {stale[0]}); re-run the sweep on a fresh registry")
     rec = {"spec": asdict(spec), "registry_digest": registry.digest(),
            "n_variants": registry.n_variants(), "grid": grid_description(),
-           "provenance": info,
+           "provenance": info, "inputs_hash": inputs_hash(),
            "frozen_at": pd.Timestamp.now(tz="UTC").isoformat()}
+    if force_refreeze and Path(path).exists():
+        rec["refrozen_at"] = rec["frozen_at"]
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(rec, indent=1, sort_keys=True))
     return rec

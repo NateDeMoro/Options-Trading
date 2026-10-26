@@ -225,3 +225,15 @@ def test_thirty_day_exact_expiry_also_annualizes_in_trading_days():
     term = _constant_vol_term(date, 0.2, [date + pd.Timedelta(days=30)], None)
     target = implied.trading_days_after(date, date + pd.Timedelta(days=30))
     assert implied.constant_maturity_iv(term, target_tdays=target) == pytest.approx(0.2, rel=1e-12)
+
+
+def test_spot_dividend_estimate_is_the_median_of_the_last_four_paid():
+    idx = pd.to_datetime(["2019-03-01", "2019-06-01", "2019-09-01", "2019-12-01", "2020-01-02"])
+    ex = pd.Timestamp(DATE) + pd.Timedelta(days=20)
+    series = pd.Series([0.5, 0.5, 0.865, 0.5, 0.5], index=idx)  # one irregular payment in the window
+    series[ex] = 9.0  # future amount: never read
+    out = implied._estimated_dividends(series, pd.Timestamp(DATE), pd.Timestamp(DATE) + pd.Timedelta(days=30))
+    assert len(out) == 1 and out[0][1] == pytest.approx(0.5)  # last four paid: .865 .5 .5 .5 -> median .5
+    older = pd.Series([0.4, 0.5, 0.6, 0.865, 0.7], index=idx)
+    older[ex] = 9.0
+    assert implied._estimated_dividends(older, pd.Timestamp(DATE), ex)[0][1] == pytest.approx(0.65)

@@ -406,6 +406,19 @@ def test_occ_distribution_closes_open_straddles_the_day_before(monkeypatch):
     assert len(ca) > 5 and (ca["expiration"] >= ex).all()
 
 
+def test_early_assignment_ignores_an_occ_adjusted_special_dividend(monkeypatch):
+    ohlc = flat_ohlc(25)
+    ohlc.loc[ohlc.index[6]:, ["open", "high", "low", "close", "close_traded"]] = 110.0
+    ex = ohlc.index[8]
+    ohlc.loc[ex, "dividends"] = 1.0
+    chain = chains_for_path(ohlc, 0.2)
+    plain = _run(ohlc, chain, strat=_OnlyFirst(), block_action_crossing=False)
+    assert bool(plain.positions.iloc[0]["call_assigned"])  # a regular dividend would trigger it
+    _occ_setup(monkeypatch, ex)
+    res = _run(ohlc, chain, strat=_OnlyFirst(), block_action_crossing=False)
+    assert not bool(res.positions.iloc[0]["call_assigned"])  # strikes were cut instead: no assignment
+
+
 # ---- sizing, fees, margin and bookkeeping columns ---------------------------------------------
 
 def test_inverse_iv_sizing_scales_contracts_by_reference_over_entry_iv():

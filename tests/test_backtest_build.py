@@ -133,3 +133,18 @@ def test_positions_carry_entry_band_z_and_mid_premium(tmp_path):
     assert positions["entry_band_z"].notna().all() and len(positions) > 0
     prem = (positions["entry_mid_call"] + positions["entry_mid_put"]) * positions["contracts"] * 100
     assert np.allclose(positions["entry_premium_mid"], prem)
+
+
+def test_entry_band_z_equals_the_signal_tables_band_z_on_the_entry_date(tmp_path):
+    ohlc = _write(tmp_path)
+    end = ohlc.index[-1] + pd.Timedelta(days=1)
+    _, positions, _ = _run(tmp_path, end, strategy_names=("always",), costs=CostModel.free_mid())
+    sig = build.signal_table(pd.read_parquet(tmp_path / "forecasts.parquet"),
+                             pd.read_parquet(tmp_path / "iv30.parquet"), TradingCalendar(set(), {}))
+    key = sig.assign(date=pd.DatetimeIndex(sig["date"]).normalize()).set_index(["ticker", "date"])["band_z"]
+    got = positions.set_index(["ticker", pd.DatetimeIndex(positions["entry_date"]).normalize()])["entry_band_z"]
+    assert len(positions) > 0 and np.allclose(got.to_numpy(), key.reindex(got.index).to_numpy())
+    # and by hand: band_z = (iv - forecast) / band with iv 0.20 (odd days) or 0.17
+    iv = {d: (0.20 if i % 2 else 0.17) for i, d in enumerate(ohlc.index)}
+    expected = positions["entry_date"].map(lambda d: (iv[pd.Timestamp(d)] - 0.15) / 0.03)
+    assert np.allclose(positions["entry_band_z"], expected)

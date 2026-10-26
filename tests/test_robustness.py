@@ -186,7 +186,7 @@ def test_holdout_runs_once_on_frozen_choice(tmp_path):
 
     res = inference.evaluate_holdout(tmp_path / "freeze.json", tmp_path / "registry.json", run_fn,
                                      tmp_path / "holdout.json", n_boot=50)
-    assert seen == [Spec()] and res["n_obs"] > 0 and "p_value" in res
+    assert seen == [Spec()] and res["filtered_minus_always"]["n_obs"] > 0 and "p_value" in res["filtered_minus_always"]
     assert res["start"] >= str(config.HOLDOUT_START)
     with pytest.raises(HoldoutError, match="already"):
         inference.evaluate_holdout(tmp_path / "freeze.json", tmp_path / "registry.json", run_fn,

@@ -112,12 +112,26 @@ def test_headline_metrics_cover_every_ticker_and_strategy(tmp_path):
     h = pd.read_csv(tmp_path / "t" / "headline_metrics.csv")
     assert set(h["ticker"]) == {"XLE", "XLF", "XLK", "COMBINED"}
     assert set(h["strategy"]) == {"always", "filtered", "random", "random_common"}
-    assert {"sharpe", "max_drawdown", "cvar_5", "peak_margin_share", "mean_open", "vm_scale",
+    assert {"sharpe", "max_drawdown_at_actual_exposure", "cvar_5_at_actual_exposure", "peak_margin_share",
+            "mean_open", "vm_scale",
             "vm_cvar_5", "vm_worst_week", "vm_max_drawdown"} <= set(h.columns)
     a = h[(h["ticker"] == "COMBINED") & (h["strategy"] == "always")].iloc[0]
     assert a["vm_scale"] == pytest.approx(1.0) and a["mean_open"] == 1
     crisis = pd.read_csv(tmp_path / "t" / "crisis_windows.csv")
-    assert {"mean_open", "model_mark_share"} <= set(crisis.columns)
+    assert {"mean_open", "model_mark_share", "total_return_at_actual_exposure",
+            "worst_day_at_actual_exposure", "max_drawdown_at_actual_exposure"} <= set(crisis.columns)
+    assert "total_return" not in crisis.columns and "max_drawdown" not in h.columns  # always labelled
+
+
+def test_random_final_rank_table_is_written_with_the_common_shift_as_reference(tmp_path):
+    run_all.run_analysis(_fake_runner, _forecasts(), _grids(), tmp_path / "t", tmp_path / "f",
+                         tmp_path / "r.json", tmp_path / "fr.json", tmp_path / "h.json",
+                         n_random=4, n_boot=20)
+    r = pd.read_csv(tmp_path / "t" / "random_final_rank.csv")
+    assert set(r["baseline"]) == {"random_common", "random"} and {"COMBINED", "XLE"} <= set(r["ticker"])
+    assert set(r.loc[r["baseline"] == "random_common", "role"]) == {"REFERENCE"}
+    assert r["rank_share"].between(0.2, 1.0).all() and (r["n_draws"] == 4).all()
+    assert "filtered_final_return_at_actual_exposure" in r.columns
 
 
 def test_rerun_after_freeze_does_not_touch_the_registry(tmp_path):
@@ -293,7 +307,9 @@ def test_inference_table_carries_every_pre_registered_answer(tmp_path):
     reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.01})
     inf = run_all.inference_table(d, reg, n_boot=50, positions=_positions(0.4))
     assert list(inf["test"]) == ["always_vs_tbills", "filtered_vs_tbills", "skill_pooled", "skill_spy",
-                                 "filtered_minus_always", "random_rank_shift", "random_rank_common_shift"]
+                                 "filtered_minus_always", "random_rank_common_shift", "random_rank_shift"]
+    assert "REFERENCE" in _test_row(inf, "random_rank_common_shift")["note"]
+    assert "secondary" in _test_row(inf, "random_rank_shift")["note"]
     skill_row = _test_row(inf, "skill_pooled")
     assert skill_row["estimate"] == pytest.approx(0.4, abs=0.1) and skill_row["p_value"] < 0.05
     assert bool(skill_row["passes"]) and skill_row["mde"] > 0 and skill_row["n_eff"] > 0
@@ -321,6 +337,7 @@ def test_freeze_stores_provenance_and_the_grid(tmp_path):
     rec = robustness.freeze(reg, Spec(), tmp_path / "fr.json")
     prov = rec["provenance"]
     assert set(prov) == {"git_commit", "git_dirty", "config_hash", "source_hash"}
+    assert len(rec["inputs_hash"]) == 64
     assert len(rec["grid"]["specs"]) == len(robustness.grid_specs()) and "band_z" in rec["grid"]["thresholds"]
     assert json.loads((tmp_path / "fr.json").read_text())["provenance"] == prov
 
@@ -422,4 +439,114 @@ def test_holdout_reports_the_three_answers_descriptively(tmp_path, monkeypatch):
     assert res["answer1_always"]["diff"] == pytest.approx(res["sharpe_always"])
     assert [r["sample"] for r in res["skill"]] == ["pooled", "SPY"]
     assert res["skill"][0]["n_positions"] > 100
-    assert "diff" in res and "p_value" in res  # the relabelled filtered-minus-always comparison
+    assert "diff" in res["filtered_minus_always"] and "p_value" in res["filtered_minus_always"]  # relabelled
+    assert res["headline"].startswith("PRIMARY") and res["primary_skill"]["sample"] == "pooled"
+    assert list(res)[:2] == ["headline", "primary_skill"]  # the JSON leads with the primary skill result
+    on_disk = json.loads((tmp_path / "h.json").read_text())
+    assert list(on_disk)[0] == "headline" and on_disk["primary_skill"]["sample"] == "pooled"
+
+
+# ---- freeze lock: dirty check, inputs hash, source-hashed registry, refreeze guard ---------------
+
+def test_is_dirty_ignores_untracked_figures_and_data_only():
+    assert not robustness.is_dirty("")
+    assert not robustness.is_dirty("?? figures/equity_curves.png\n?? data/results/tables/x.csv\n")
+    assert robustness.is_dirty(" M vrp/config.py\n")  # tracked change
+    assert robustness.is_dirty(" M figures/equity_curves.png\n")  # tracked figure modified: still refuses
+    assert robustness.is_dirty("?? figures/a.png\n?? vrp/new_module.py\n")  # untracked source
+    assert robustness.is_dirty("?? notes/scratch.md\n")
+    assert robustness.is_dirty("A  vrp/x.py\n")
+
+
+def test_provenance_clean_check_on_a_real_git_repo(tmp_path, monkeypatch):
+    import subprocess
+
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.email=t@t", "-c", "user.name=t", *a],
+                       check=True, capture_output=True)
+
+    (tmp_path / "vrp").mkdir()
+    (tmp_path / "vrp" / "config.py").write_text("x = 1")
+    git("init")
+    git("add", ".")
+    git("commit", "-m", "init", "--no-verify")
+    monkeypatch.undo()  # drop the autouse stub: this test needs the real provenance()
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    assert robustness.provenance()["git_dirty"] is False
+    (tmp_path / "figures").mkdir()
+    (tmp_path / "figures" / "a.png").write_text("png")
+    (tmp_path / "data" / "results").mkdir(parents=True)
+    (tmp_path / "data" / "results" / "r.csv").write_text("1")
+    assert robustness.provenance()["git_dirty"] is False  # generated outputs only
+    (tmp_path / "vrp" / "new.py").write_text("y = 2")
+    assert robustness.provenance()["git_dirty"] is True  # untracked source refuses
+    (tmp_path / "vrp" / "new.py").unlink()
+    (tmp_path / "vrp" / "config.py").write_text("x = 2")
+    assert robustness.provenance()["git_dirty"] is True  # tracked change refuses
+
+
+def test_inputs_hash_covers_chains_underlying_and_rates(tmp_path, monkeypatch):
+    monkeypatch.undo()  # drop the autouse stub
+    for d in ("c", "u"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "c" / "SPY.parquet").write_bytes(b"chain")
+    (tmp_path / "u" / "SPY.parquet").write_bytes(b"und")
+    (tmp_path / "rates.parquet").write_bytes(b"rates")
+    kw = dict(chains_dir=tmp_path / "c", underlying_dir=tmp_path / "u", rates_path=tmp_path / "rates.parquet")
+    h = robustness.inputs_hash(**kw)
+    assert robustness.inputs_hash(**kw) == h and len(h) == 64
+    (tmp_path / "c" / "notes.txt").write_text("not parquet")
+    assert robustness.inputs_hash(**kw) == h
+    for f in ("c/SPY.parquet", "u/SPY.parquet", "rates.parquet"):
+        (tmp_path / f).write_bytes(b"changed")
+        assert robustness.inputs_hash(**kw) != h
+        h = robustness.inputs_hash(**kw)
+    (tmp_path / "c" / "XLE.parquet").write_bytes(b"new ticker")
+    assert robustness.inputs_hash(**kw) != h
+
+
+def test_holdout_refuses_when_the_processed_inputs_changed(tmp_path, monkeypatch):
+    runner = _frozen(tmp_path, monkeypatch)
+    monkeypatch.setattr(robustness, "inputs_hash", lambda *a, **k: "different")
+    with pytest.raises(robustness.HoldoutError, match="processed inputs"):
+        run_all.run_holdout(runner, tmp_path / "fr.json", tmp_path / "r.json", tmp_path / "h.json", n_boot=20)
+    assert not (tmp_path / "h.json").exists()
+
+
+def _two_trials(tmp_path):
+    reg = Registry(tmp_path / "r.json")
+    reg.record(Spec(), {"sharpe_filtered_daily": 0.01})
+    reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.02})
+    return reg
+
+
+def test_registry_entries_carry_the_source_hash_and_freeze_refuses_stale_ones(tmp_path, monkeypatch):
+    monkeypatch.setattr(robustness, "provenance", lambda: _clean())
+    reg = _two_trials(tmp_path)
+    assert all(e["source_hash"] == robustness.source_hash() for e in reg.entries)
+    reg.entries[1]["source_hash"] = "old-code"
+    with pytest.raises(robustness.HoldoutError, match="different sources"):
+        robustness.freeze(reg, Spec(), tmp_path / "fr.json")
+    legacy = Registry(tmp_path / "legacy.json")
+    legacy.entries = [{k: v for k, v in e.items() if k != "source_hash"} for e in reg.entries]
+    with pytest.raises(robustness.HoldoutError, match="different sources"):
+        robustness.freeze(legacy, Spec(), tmp_path / "fr.json")
+    reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.02})  # a rerun on current code replaces it
+    robustness.freeze(reg, Spec(), tmp_path / "fr.json")
+
+
+def test_freeze_refuses_to_overwrite_or_follow_a_holdout_without_the_force_flag(tmp_path, monkeypatch):
+    monkeypatch.setattr(robustness, "provenance", lambda: _clean())
+    reg = _two_trials(tmp_path)
+    first = robustness.freeze(reg, Spec(), tmp_path / "fr.json")
+    with pytest.raises(robustness.HoldoutError, match="already exists"):
+        robustness.freeze(reg, Spec(), tmp_path / "fr.json")
+    assert json.loads((tmp_path / "fr.json").read_text())["frozen_at"] == first["frozen_at"]
+    again = robustness.freeze(reg, Spec(), tmp_path / "fr.json", force_refreeze=True)
+    assert "refrozen_at" in again and "refrozen_at" not in first
+    (tmp_path / "h.json").write_text("{}")
+    with pytest.raises(robustness.HoldoutError, match="holdout result exists"):
+        robustness.freeze(reg, Spec(), tmp_path / "fr2.json", holdout_path=tmp_path / "h.json")
+    robustness.freeze(reg, Spec(), tmp_path / "fr2.json", holdout_path=tmp_path / "h.json", force_refreeze=True)
+    with pytest.raises(robustness.HoldoutError, match="holdout result exists"):
+        run_all.freeze_choices(tmp_path / "r.json", tmp_path / "fr3.json", holdout_path=tmp_path / "h.json")

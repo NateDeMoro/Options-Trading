@@ -13,6 +13,7 @@ Source: third review (five angles, real data). Each item maps to a row in `notes
 
 - Skill-test bootstrap block: 63 entry dates (`config.SKILL_BLOCK`) decides pass/fail; the slope p-value is also reported at 21 and 126 (`SKILL_SENSITIVITY_BLOCKS`) as sensitivity. Reason: positions live up to ~45 days and volatility regimes persist, so 21 understates the SE.
 - Freeze lock: refuse to freeze and refuse the holdout on a dirty tree or without git/commit; replace "any commit voids" with fingerprints (config hash, source hash of `vrp/**/*.py` + `pyproject.toml` + `uv.lock`); docs, notes and tests may change after the freeze.
+- Fourth review (user, 2026-10-25): the primary skill slope is an inverse-variance weighted fixed-effects slope (weight per ticker = 1 / variance of that ticker's return on premium in the test sample; dispersion only; weights recomputed inside each bootstrap resample). Pass rule: one-sided p < 0.05 at BOTH the 63- and the 126-date block; 21 is a reported sensitivity only. Common-shift baseline is the reference for the rank and figure band. Freeze also hashes the processed inputs, registry entries carry source_hash, and a re-freeze needs `--force-refreeze`.
 - `position_table` with an `end` raises on any position entered before `end` that settled or closed on or after it (`exit_date` is recorded by the engine).
 
 ## Change spec

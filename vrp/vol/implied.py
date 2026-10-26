@@ -2,7 +2,7 @@
 
 Open when changing how IV, the forward or the hedge spot are derived from a day's chain.
 Everything prices off the implied forward (dividends only enter the 15:45 spot back-out, estimated
-from the last dividend already paid); time is calendar
+from the median of the last four paid dividends); time is calendar
 days / 365 and rates are continuous, matching vrp/data/quality.py. The 30-day IV interpolates
 total variance in trading-day time (holiday-aware when a calendar is given), so a weekend does not
 count as variance-bearing time.
@@ -105,8 +105,10 @@ def _estimated_dividends(dividends: pd.Series | None, start: pd.Timestamp, end: 
     """Use when listing dividends to add back to spot: the schedule's ex-dates in (start, end].
 
     The ex-date morning is already past at the 15:45 snapshot. Ex-dates are published in advance
-    but the amount is not known, so each is estimated by the last regular dividend already paid
-    as of `start` (ex-date on or before it); with none paid yet the dividend is ignored. The
+    but the amount is not known, so each is estimated by the median of the last four regular
+    dividends already paid as of `start` (ex-date on or before it; fewer when fewer exist), which
+    keeps one irregular payment from carrying into the next quarter; with none paid yet the
+    dividend is ignored. Pass the series without OCC-adjusted specials (spot_dividends). The
     realized future amount is never used.
     """
     if dividends is None or len(dividends) == 0:
@@ -114,7 +116,7 @@ def _estimated_dividends(dividends: pd.Series | None, start: pd.Timestamp, end: 
     past = dividends[dividends.index <= start]
     if past.empty:
         return []
-    est = float(past.iloc[-1])
+    est = float(past.iloc[-4:].median())
     d = dividends[(dividends.index > start) & (dividends.index <= end)]
     return [((i - start).days / config.DAYS_PER_YEAR, est) for i in d.index]
 
@@ -172,8 +174,8 @@ def snapshot_spot(term: pd.DataFrame, date, r: float, dividends: pd.Series | Non
 
     The median, over up to `n_expiries` nearest expiries with at least `min_dte` calendar days to
     expiry, of the spot backed out of each implied forward (discounted forward plus the present
-    value of ex-dividend payments before that expiry, each estimated from the last dividend already
-    paid; see _estimated_dividends). Expiries closer than `min_dte` days carry the noisy
+    value of ex-dividend payments before that expiry, each estimated from the median of the last four
+    dividends already paid; see _estimated_dividends). Expiries closer than `min_dte` days carry the noisy
     early-exercise premium of near-the-money American options, so they are skipped; if none is
     far enough, the nearest expiry with any days left is used.
     """

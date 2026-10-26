@@ -5,14 +5,17 @@ import pytest
 from vrp.analysis import skill
 
 
-def _world(beta, n_dates=300, seed=0, tickers=("XLE", "XLF", "XLK"), offsets=(0.0, 0.5, -0.4), noise=1.0):
-    """One position per ticker per date; return on premium = ticker level + beta * band_z + noise."""
+def _world(beta, n_dates=300, seed=0, tickers=("XLE", "XLF", "XLK"), offsets=(0.0, 0.5, -0.4), noise=1.0,
+           noises=None):
+    """One position per ticker per date; return on premium = ticker level + beta * band_z + noise
+    (`noises`: one noise scale per ticker, overriding `noise`)."""
     rng = np.random.default_rng(seed)
+    noises = noises or (noise,) * len(tickers)
     dates = pd.bdate_range("2019-01-02", periods=n_dates)
     rows = []
-    for t, off in zip(tickers, offsets):
+    for t, off, nz in zip(tickers, offsets, noises):
         z = rng.normal(size=n_dates)
-        ret = off + beta * z + rng.normal(scale=noise, size=n_dates)
+        ret = off + beta * z + rng.normal(scale=nz, size=n_dates)
         rows.append(pd.DataFrame({"ticker": t, "entry_date": dates, "ret": ret, "band_z": z}))
     return pd.concat(rows, ignore_index=True).sort_values(["entry_date", "ticker"]).reset_index(drop=True)
 
@@ -66,8 +69,10 @@ def test_vectorized_bootstrap_matches_resampled_regressions():
         idx = skill.draw_date_indices(80, 10, rng)  # same draws, then the plain regression
         dates = np.sort(df["entry_date"].unique())[idx]
         parts = [df[df["entry_date"] == d] for d in dates]
-        slow.append(skill.fe_slope(pd.concat(parts, ignore_index=True)))
+        slow.append(skill.fe_slope(pd.concat(parts, ignore_index=True), weighted=True))  # weights re-estimated
     assert np.allclose(fast, slow)
+    fast_u = skill.bootstrap_slopes(df, n_boot=5, block=10, seed=11, weighted=False)
+    assert not np.allclose(fast_u, fast)
 
 
 def test_effective_n_and_minimum_detectable_slope():
@@ -145,3 +150,67 @@ def test_skill_tables_pool_the_three_etfs_and_report_spy_separately():
     assert list(rows["sample"]) == ["pooled", "SPY"]
     assert rows.set_index("sample").loc["pooled", "n_positions"] == 900  # SPY is not in the pool
     assert set(quints["sample"]) == {"pooled", "SPY"}
+
+
+def test_weighted_slope_matches_a_hand_computed_wls_with_ticker_dummies():
+    df = _world(0.3, n_dates=120, noises=(0.5, 1.0, 3.0))
+    w = 1.0 / df.groupby("ticker")["ret"].var(ddof=1)
+    assert np.allclose(skill.ticker_weights(df), w)
+    X = np.column_stack([df["band_z"], *[(df["ticker"] == t).astype(float) for t in ("XLE", "XLF", "XLK")]])
+    sw = np.sqrt(df["ticker"].map(w).to_numpy())
+    beta = np.linalg.lstsq(X * sw[:, None], df["ret"].to_numpy() * sw, rcond=None)[0]
+    assert skill.fe_slope(df, weighted=True) == pytest.approx(beta[0], rel=1e-9)
+    assert skill.skill_test(df, n_boot=50)["slope"] == pytest.approx(beta[0], rel=1e-9)
+    assert skill.skill_test(df, n_boot=50)["slope_unweighted"] == pytest.approx(skill.fe_slope(df), rel=1e-9)
+
+
+def test_weights_use_dispersion_only_not_the_signal_return_relationship():
+    df = _world(0.0, n_dates=100, noises=(0.5, 1.0, 3.0))
+    steep = df.assign(ret=df["ret"] + 5.0 * df["band_z"])  # a huge slope: residual variance unchanged
+    flat_w, steep_w = skill.ticker_weights(df), skill.ticker_weights(steep)
+    # weights follow the raw variance of ret, so they move with the added signal term
+    assert not np.allclose(flat_w, steep_w)
+    shifted = df.assign(ret=df["ret"] + df["ticker"].map({"XLE": 10.0, "XLF": -3.0, "XLK": 1.0}))
+    assert np.allclose(skill.ticker_weights(shifted), flat_w)  # level shifts do not matter
+
+
+def test_weighted_test_keeps_nominal_size_in_a_no_skill_world():
+    rejects = 0
+    for seed in range(120):
+        res = skill.skill_test(_world(0.0, n_dates=400, seed=seed, noises=(0.5, 1.0, 3.0)), n_boot=300,
+                               block=21, seed=seed)
+        rejects += res["p_value"] < 0.05
+    assert rejects / 120 <= 0.15  # nominal 5% (about 8-9% measured at this size); slack for 120 seeds
+
+
+def test_weighting_lowers_slope_spread_when_one_ticker_is_noisy():
+    w, u = [], []
+    for seed in range(80):
+        df = _world(0.2, n_dates=150, seed=seed, noises=(0.5, 0.5, 3.0))
+        w.append(skill.fe_slope(df, weighted=True))
+        u.append(skill.fe_slope(df))
+    assert np.std(w) < 0.8 * np.std(u)
+    assert abs(np.mean(w) - 0.2) < 0.03  # still unbiased
+
+
+def test_quintiles_are_ranked_within_ticker():
+    # ticker levels in band_z differ a lot and returns have no slope: pooled raw sorting would
+    # show a rising pattern through the ticker levels; within-ticker sorting must not
+    df = _world(0.0, n_dates=600, offsets=(-2.0, 0.0, 2.0))
+    df["band_z"] = df["band_z"] + df["ticker"].map({"XLE": -5.0, "XLF": 0.0, "XLK": 5.0})
+    qt = skill.quintile_table(df)
+    assert list(qt["n"]) == [360] * 5  # each ticker contributes 120 to every quintile
+    assert qt["ret_mean"].max() - qt["ret_mean"].min() < 0.3
+    assert qt["band_z_mean"].between(-1.6, 1.6).all()  # raw band_z means are comparable across quintiles
+
+
+def test_pass_rule_needs_both_the_63_and_126_blocks_and_ignores_21():
+    from vrp import config
+    assert config.SKILL_PASS_BLOCKS == (63, 126)
+    assert skill.passes(0.01, 0.04) is True
+    assert skill.passes(0.01, 0.06) is False  # 63 alone is not enough
+    assert skill.passes(0.06, 0.01) is False
+    assert skill.passes(float("nan"), 0.01) is None
+    rows, _ = skill.skill_tables(_positions(_world(0.4, n_dates=300)), n_boot=100, seed=0)
+    r = rows.iloc[0]
+    assert skill.passes(r["p_value"], r["p_block_126"]) is True  # p_block_21 is not an argument

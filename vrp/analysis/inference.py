@@ -229,13 +229,19 @@ def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: in
     """Use once, after choices are frozen, to evaluate the frozen spec on dates >= HOLDOUT_START.
 
     run_fn(spec) must return the daily frame (all strategies, tickers and COMBINED) covering the
-    holdout. Refuses without a freeze record, if the registry changed after freezing, if the git
-    commit or the vrp/config.py hash differs from the frozen one, or if a result already exists.
-    Writes the result JSON and returns it. The three pre-registered answers are computed once and
-    reported descriptively (sign and size; the holdout is too short for a pass/fail test):
-    `answer1_always` and `answer2_filtered` (Sharpe of daily excess returns against zero),
-    `skill` (the return-on-premium regression, when `positions_fn(spec)` gives always-sell's
-    positions) and the relabelled filtered-minus-always comparison at the top level.
+    holdout. Refuses without a freeze record, if the registry changed after freezing, if the
+    working tree is dirty or git is unavailable, if the vrp/config.py hash, the source
+    fingerprint or the processed-inputs hash differs from the frozen one (a new commit that only
+    touches docs, notes or tests is fine), or if a result already exists. Writes the result JSON
+    (the daily frame goes beside it, first, so the result file marks "done") and returns it.
+
+    Reported descriptively (sign and size; the holdout is too short for a pass/fail test), with
+    the primary skill result first: `headline` names it and `primary_skill` is the pooled
+    return-on-premium regression row (when `positions_fn(spec)` gives always-sell's positions;
+    `skill` holds the pooled and SPY rows). Then `answer1_always` and `answer2_filtered` (Sharpe of
+    daily excess returns against zero) and the relabelled filtered-minus-always comparison under
+    `filtered_minus_always` (a joint test of skill and exposure, uninformative when always-sell's
+    Sharpe is near zero). SEs, effective n and Sharpe intervals are approximate.
     """
     freeze_path, result_path = Path(freeze_path), Path(result_path)
     if not freeze_path.exists():
@@ -256,24 +262,36 @@ def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: in
     a = robustness.returns(daily, "always")
     boot = bootstrap_sharpe_diff(f, a, n_boot=n_boot, seed=seed)
     cap = metrics_mod.capital_for("COMBINED")
+    positions = positions_fn(spec) if positions_fn is not None else None
+    skill_rows = skill_quints = primary = None
+    if positions is not None:
+        rows, quints = skill.skill_tables(positions, start=config.HOLDOUT_START, n_boot=n_boot, seed=seed)
+        skill_rows, skill_quints = rows.to_dict("records"), quints.to_dict("records")
+        pooled = [r for r in skill_rows if r["sample"] == "pooled"]
+        primary = pooled[0] if pooled else None
+    headline = ("PRIMARY: does the signal pick better trades? Pooled return-on-premium slope on entry "
+                "band_z (see primary_skill); descriptive only on the holdout"
+                if primary is not None else
+                "primary skill result unavailable (no positions given); the Sharpe answers below are "
+                "secondary and descriptive only")
     res = {
+        "headline": headline, "primary_skill": primary,
         "spec": rec["spec"], "n_variants": rec["n_variants"], "provenance": rec["provenance"],
         "start": str(daily["date"].min().date()), "end": str(daily["date"].max().date()),
         "descriptive_only": "holdout reported as sign and size with low power, not pass/fail",
-        "sharpe_filtered": sharpe(f), "sharpe_always": sharpe(a), **boot,
         "answer1_always": bootstrap_sharpe_vs_zero(a, n_boot=n_boot, seed=seed),
         "answer2_filtered": bootstrap_sharpe_vs_zero(f, n_boot=n_boot, seed=seed),
+        "filtered_minus_always": {"sharpe_filtered": sharpe(f), "sharpe_always": sharpe(a), **boot,
+                                  "note": "joint test of skill and exposure; secondary"},
+        "sharpe_filtered": sharpe(f), "sharpe_always": sharpe(a),
         "filtered": metrics_mod.summarize(daily[(daily["strategy"] == "filtered")
                                                 & (daily["ticker"] == "COMBINED")], cap),
         "always": metrics_mod.summarize(daily[(daily["strategy"] == "always")
                                               & (daily["ticker"] == "COMBINED")], cap),
     }
-    positions = positions_fn(spec) if positions_fn is not None else None
     if positions is not None:
-        rows, quints = skill.skill_tables(positions, start=config.HOLDOUT_START, n_boot=n_boot, seed=seed)
-        res["skill"] = rows.to_dict("records")
-        res["skill_quintiles"] = quints.to_dict("records")
+        res["skill"], res["skill_quintiles"] = skill_rows, skill_quints
     result_path.parent.mkdir(parents=True, exist_ok=True)
     daily.to_parquet(result_path.with_suffix(".daily.parquet"))  # first: the result file marks "done"
-    result_path.write_text(json.dumps(res, indent=1, sort_keys=True, default=float))
+    result_path.write_text(json.dumps(res, indent=1, sort_keys=False, default=float))
     return res

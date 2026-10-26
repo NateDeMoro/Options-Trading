@@ -17,10 +17,14 @@ UNDERLYING_START = dt.date(1998, 12, 1)
 # Every date on or after this is locked; only the phase 4 holdout step may read it.
 HOLDOUT_START = dt.date(2024, 7, 1)
 # Skill test (vrp.analysis.skill): bootstrap block length in entry dates, pre-registered at 63
-# (about one holding period of ~30 days and the persistence of volatility regimes, with margin);
-# the slope's p-value is also reported at the sensitivity lengths, which never decide pass/fail.
+# (about one holding period of ~30 days and the persistence of volatility regimes, with margin).
+# The slope's p-value is reported at 21, 63 and 126. Pass rule (pre-registered): one-sided p < 0.05 at
+# BOTH 63 and 126 (a very persistent regime can make 63 alone over-reject); 21 is a reported
+# sensitivity only and never decides pass/fail.
 SKILL_BLOCK = 63
-SKILL_SENSITIVITY_BLOCKS = (21, 126)
+SKILL_SENSITIVITY_BLOCKS = (21, 126)  # extra p-value columns (p_block_21, p_block_126)
+SKILL_PASS_BLOCKS = (63, 126)  # the pass rule needs p < SKILL_ALPHA at each of these
+SKILL_ALPHA = 0.05
 
 # Special distributions the OCC handled by adjusting option strikes (yfinance records them only as
 # a dividend). Each is a corporate action for the engine (no entry crosses it, open straddles close
@@ -125,3 +129,8 @@ SIGNAL_WARMUP_DAYS = max(math.ceil(PREMIUM_MIN_FRAC * PREMIUM_WINDOW) - 1, BAND_
 HOLIDAY_ALLOWANCE_DAYS = 10
 PRIMARY_SAMPLE_START = dt.date.fromisoformat(str(np.busday_offset(
     OPTION_START.isoformat(), SIGNAL_WARMUP_DAYS + HOLIDAY_ALLOWANCE_DAYS, roll="forward")))
+
+# Freeze/holdout clean-tree check: untracked files under these prefixes (generated figures and the
+# ignored data directory) do not make the tree dirty; tracked changes anywhere, and untracked files
+# elsewhere (vrp/, tests/, notes/ ...), still do.
+DIRTY_IGNORE_UNTRACKED = ("figures/", "data/")

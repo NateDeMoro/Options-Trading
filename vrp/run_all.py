@@ -5,11 +5,13 @@ Run: uv run python -m vrp.run_all [--from-stage data|vol|analysis] [--n-random 1
 Pre-registered hypothesis (README "Hypothesis"): answer 1 always-sell beats T-bills, answer 2 the
 filtered strategy beats T-bills (studentized block bootstrap, one-sided), answer 3 (primary) the
 signal picks better trades (vrp.analysis.skill: return on premium on entry band_z, pooled with
-ticker fixed effects, date-block bootstrap; passes at one-sided p < 0.05).
+ticker fixed effects, inverse-variance ticker weights, date-block bootstrap; passes at one-sided
+p < 0.05 at both the 63- and the 126-date block).
 Open when changing the pipeline order, the analysis tables/figures written, or the freeze and
 holdout steps. Data downloads need the reader's own ThetaData key (phase 1); everything after
 reads cached parquet. The analysis stage sweeps the robustness grid (recording every variant in
-the registry), writes tables to data/results/tables and figures to figures/. `--freeze` stores the
+the registry), writes tables to data/results/tables (level metrics are labelled `_at_actual_exposure`) and
+figures to figures/. `--freeze` stores the
 chosen spec, the registry digest, the git commit, the config and source hashes and the grid (refusing on a dirty tree); `--run-holdout` then evaluates the frozen spec on dates on or
 after HOLDOUT_START exactly once (it refuses if the registry, the config hash or the source fingerprint changed after freezing, or the tree is dirty). Once a
 freeze record exists, re-running the analysis stage reuses the stored grid and never touches the
@@ -79,6 +81,29 @@ def _random_rank(daily: pd.DataFrame, strategy: str, sf: float) -> tuple[float, 
     return share, len(sr)
 
 
+BASELINES = (("random_common", "REFERENCE"), ("random", "secondary"))
+
+
+def final_rank_table(daily: pd.DataFrame) -> pd.DataFrame:
+    """Use for where the filter's final cumulative excess return falls among the shifted-pattern
+    draws, per ticker and COMBINED: rank_share is the share of draws at or above it (+1
+    corrected). Returns are at actual exposure; the common-shift baseline is the reference."""
+    rows = []
+    for t in sorted(daily["ticker"].unique()):
+        f = robustness.returns(daily, "filtered", t)
+        if f.empty:
+            continue
+        final = float(f.sum())
+        for name, role in BASELINES:
+            n = int(daily[(daily["strategy"] == name) & (daily["ticker"] == t)]["params"].nunique())
+            if n:
+                rows.append({"ticker": t, "baseline": name, "role": role, "n_draws": n,
+                             "filtered_final_return_at_actual_exposure": final,
+                             "rank_share": figures.random_final_rank(daily, final, t, name)})
+    return pd.DataFrame(rows, columns=["ticker", "baseline", "role", "n_draws",
+                                       "filtered_final_return_at_actual_exposure", "rank_share"])
+
+
 INFERENCE_COLUMNS = ["test", "estimate", "se", "p_value", "ci_low_1s", "n_obs", "n_eff", "mde",
                      *[f"p_block_{b}" for b in config.SKILL_SENSITIVITY_BLOCKS],
                      "passes", "sharpe_filtered", "sharpe_always", "n_trials", "sr0_daily",
@@ -93,10 +118,12 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
     1. always_vs_tbills and 2. filtered_vs_tbills: Sharpe of daily excess returns above zero
     (studentized block bootstrap); row 2 also carries the deflated Sharpe (trials = signal x
     threshold variants, effective sample size from the bootstrap). 3. skill_pooled (primary,
-    `passes` at p < 0.05) and skill_spy: the skill regression on always-sell's positions, when
+    `passes` at p < 0.05 at both the 63- and 126-date blocks) and skill_spy: the skill regression on always-sell's positions, when
     `positions` are given. Also filtered_minus_always (a joint test of skill and exposure,
     uninformative when always-sell's Sharpe is near zero) and the random-baseline ranks of the
-    filtered Sharpe (shifted pattern per ticker, and one common shift).
+    filtered Sharpe: one common shift across tickers is the reference, the per-ticker shift is
+    secondary (it breaks cross-ticker clustering). Standard errors, effective n, minimum detectable
+    slopes and Sharpe intervals are approximate (the bootstrap SE runs a few percent small in heavy tails).
     """
     f = robustness.returns(daily, "filtered")
     a = robustness.returns(daily, "always")
@@ -125,17 +152,21 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
                          "p_value": r["p_value"], "n_obs": r["n_positions"], "n_eff": r["n_eff"],
                          "mde": r["mde_slope"], **{c: r[c] for c in r.index if c.startswith("p_block_")},
                          "sharpe_filtered": sf, "sharpe_always": sa,
-                         "passes": bool(r["p_value"] < 0.05) if primary and np.isfinite(r["p_value"]) else None,
+                         "passes": skill.passes(r["p_value"], r["p_block_126"]) if primary else None,
                          "note": ("PRIMARY: slope of return on premium on entry band_z, ticker fixed effects, "
                                   "date-block bootstrap" if primary else "secondary: SPY alone")})
     diff = inference.bootstrap_sharpe_diff(f, a, n_boot=n_boot)
     add("filtered_minus_always", diff["diff"], diff,
         note="joint test of skill and exposure; uninformative when always-sell's Sharpe is near zero")
-    for name, label in (("random", "random_rank_shift"), ("random_common", "random_rank_common_shift")):
+    for name, label, role in (("random_common", "random_rank_common_shift", "REFERENCE"),
+                              ("random", "random_rank_shift", "secondary")):
         share, n = _random_rank(daily, name, sf)
         if n:
             add(label, sf, rank_share=share, n_random=n,
-                note="share of shifted-pattern draws with Sharpe at or above the filter's (+1 corrected)")
+                note=(f"{role}: share of shifted-pattern draws with Sharpe at or above the filter's (+1 corrected); "
+                      + ("one shift common to all tickers keeps the filter's cross-ticker clustering"
+                         if name == "random_common" else
+                         "per-ticker shifts break that clustering and bias the rank against the filter")))
     return pd.DataFrame(rows).reindex(columns=INFERENCE_COLUMNS)
 
 
@@ -172,9 +203,10 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
         hd = pd.read_parquet(Path(holdout_path).with_suffix(".daily.parquet"))
         full = pd.concat([primary, _primary_rows(hd, PRIMARY)], ignore_index=True)
     out = {"robustness_grid.csv": grid_path}
-    tables = [("headline_metrics.csv", headline_table(primary)),
+    tables = [("headline_metrics.csv", metrics.label_actual_exposure(headline_table(primary))),
               ("inference.csv", inference_table(primary, registry, n_boot, primary_positions)),
-              ("crisis_windows.csv", robustness.crisis_table(full, holdout_done))]
+              ("crisis_windows.csv", metrics.label_actual_exposure(robustness.crisis_table(full, holdout_done))),
+              ("random_final_rank.csv", final_rank_table(primary))]
     if primary_positions is not None:
         tables.append(("skill_quintiles.csv", skill.quintile_tables(
             primary_positions, config.PRIMARY_SAMPLE_START, config.HOLDOUT_START)))
@@ -195,10 +227,14 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
     return out
 
 
-def freeze_choices(registry_path, freeze_path, spec: Spec = PRIMARY) -> dict:
+def freeze_choices(registry_path, freeze_path, spec: Spec = PRIMARY, holdout_path=None,
+                   force_refreeze: bool = False) -> dict:
     """Use once the sweep is done and choices are final: lock the spec, the registry digest, the
-    git commit, the config hash and the grid."""
-    return robustness.freeze(Registry(registry_path), spec, freeze_path)
+    git commit, the config and source hashes, the processed-inputs hash and the grid. Refuses to
+    replace an existing freeze or to freeze after a holdout result unless `force_refreeze`."""
+    holdout_path = Path(freeze_path).with_name(HOLDOUT_RESULT.name) if holdout_path is None else holdout_path
+    return robustness.freeze(Registry(registry_path), spec, freeze_path, holdout_path=holdout_path,
+                             force_refreeze=force_refreeze)
 
 
 def run_holdout(run_fn, freeze_path, registry_path, result_path, n_boot: int = 2000) -> dict:
@@ -292,6 +328,9 @@ def main(argv=None) -> None:
     ap.add_argument("--n-random", type=int, default=1000)
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--freeze", action="store_true", help="lock the primary spec and registry")
+    ap.add_argument("--force-refreeze", action="store_true",
+                    help="with --freeze: replace an existing freeze record or freeze although a holdout "
+                         "result exists (deliberate, recorded as refrozen_at; never needed normally)")
     ap.add_argument("--run-holdout", action="store_true", help="evaluate the frozen spec once")
     a = ap.parse_args(argv)
     stages = ["data", "vol", "analysis"]  # the backtest runs inside the analysis stage
@@ -313,11 +352,11 @@ def main(argv=None) -> None:
 
     analysis()
     if a.freeze:
-        print(freeze_choices(REGISTRY, FREEZE))
+        print(freeze_choices(REGISTRY, FREEZE, force_refreeze=a.force_refreeze))
     if a.run_holdout:
         res = run_holdout(make_holdout_runner(a.tickers), FREEZE, REGISTRY, HOLDOUT_RESULT, a.n_boot)
-        print(json.dumps({k: res[k] for k in ("start", "end", "sharpe_filtered", "sharpe_always",
-                                              "diff", "ci_low", "ci_high", "p_value")}, indent=1))
+        print(json.dumps({k: res[k] for k in ("headline", "primary_skill", "start", "end", "answer1_always",
+                                              "answer2_filtered")}, indent=1, default=float))
         analysis()  # adds the post-holdout crisis windows; the registry is locked
     print(f"tables in {TABLES_DIR}, figures in {FIGURES_DIR}")
 

@@ -14,3 +14,11 @@ def clean_provenance(monkeypatch):
     itself override robustness.provenance."""
     from vrp.analysis import robustness
     monkeypatch.setattr(robustness, "provenance", lambda: dict(CLEAN_PROVENANCE))
+
+
+@pytest.fixture(autouse=True)
+def stub_inputs_hash(monkeypatch):
+    """Use so freeze/holdout tests never hash the real data/ directory; tests of inputs_hash itself
+    call monkeypatch.undo() first."""
+    from vrp.analysis import robustness
+    monkeypatch.setattr(robustness, "inputs_hash", lambda *a, **k: "0" * 64)

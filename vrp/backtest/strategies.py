@@ -2,7 +2,7 @@
 
 Open when changing what triggers a new straddle or the no-skill baseline. All read one signal
 frame (date, ticker, signal) so they share the same eligible days (signal defined). The baseline
-(ShiftedSell, strategy names "random" and "random_common") replays the filter's own entry days
+(ShiftedSell, strategy names "random_common" (reference) and "random" (per-ticker, secondary)) replays the filter's own entry days
 shifted circularly in time, restricted to days always-sell really entered (`enterable`), so it
 has the filter's clustering and tilt in time but no alignment with the signal.
 """
@@ -61,11 +61,13 @@ class ShiftedSell(Strategy):
     """Use for the no-skill baseline: the filter's own entry pattern, circularly shifted in time.
 
     pattern: ticker -> the days the filter really entered. The pattern keeps the filter's
-    clustering in time and its entry count; only its alignment with the market is randomized, so
-    a filter with no skill beats these draws about half the time. Each seed draws one shift.
-    `common=False` shifts every ticker independently, along that ticker's own eligible days;
-    `common=True` applies one shift across tickers, along the union of their eligible days, which
-    keeps cross-ticker timing (the tickers' filter days coincide in crises). `enterable`: ticker ->
+    clustering in time and its entry count; only its alignment with the market is randomized.
+    Each seed draws one shift. `common=True` (strategy "random_common") is the REFERENCE
+    baseline: one shift across tickers, along the union of their eligible days, keeps cross-ticker
+    timing (the tickers' filter days coincide in crises), so a filter with no skill beats these
+    draws about half the time. `common=False` (strategy "random", secondary) shifts every ticker
+    independently along its own eligible days, which breaks that clustering: a no-skill filter
+    then ranks below 50% (about 40% in simulation), so it is biased against the filter. `enterable`: ticker ->
     days a position really opens when asked (no snapshot, selection, IV or corporate-action skip);
     shifted days outside it are dropped, so no draw is ever skipped and realized entries can fall
     below the filter's. Without it, shifted days are kept only where the signal is defined.
