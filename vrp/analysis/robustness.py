@@ -20,13 +20,14 @@ until the holdout has been run.
 import hashlib
 import json
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from vrp import config
+from vrp import config, progress
 from vrp.analysis import metrics
 from vrp.backtest.costs import CostModel
 from vrp.signal import VARIANTS
@@ -382,7 +383,15 @@ def run_sweep(specs, run_fn, registry: Registry, start=None) -> pd.DataFrame:
     filtered and always-sell and their difference.
     """
     specs = list(specs)
-    dailies = [run_fn(spec) for spec in specs]
+    dailies = []
+    for i, spec in enumerate(specs, 1):
+        log = config.BACKTEST_PROGRESS
+        if log:
+            progress.emit(f"spec {i}/{len(specs)} start {spec.id}")
+        t0 = time.monotonic()
+        dailies.append(run_fn(spec))
+        if log:
+            progress.emit(f"spec {i}/{len(specs)} done {spec.id} in {progress.fmt_secs(time.monotonic() - t0)}")
     start = common_start(dailies) if start is None else pd.Timestamp(start)
     rows = []
     for spec, daily in zip(specs, dailies):

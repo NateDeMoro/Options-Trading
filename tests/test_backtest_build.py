@@ -164,3 +164,59 @@ def test_systematic_common_shifts_run_one_baseline_per_monthly_shift(tmp_path):
     assert len(labels) == len(want) and want  # one draw per shift; n_random is ignored
     assert all("seed=shift" in p for p in labels)
     assert not (skips["strategy"] == "random_common").any()
+
+
+def _assert_same(a, b):
+    for x, y in zip(a, b):
+        pd.testing.assert_frame_equal(x, y, check_exact=True)
+
+
+def test_parallel_replays_equal_serial_including_shifted_baselines(tmp_path):
+    ohlc = _write(tmp_path)
+    end = ohlc.index[-1] + pd.Timedelta(days=1)
+    kw = dict(strategy_names=("always", "filtered", "random", "random_common"), costs=CostModel.free_mid(),
+              n_random=2, shift_step=40)
+    try:
+        serial = _run(tmp_path, end, workers=0, **kw)
+        parallel = _run(tmp_path, end, workers=2, **kw)
+        again = _run(tmp_path, end, workers=2, **kw)  # a reused pool gives the same frames
+    finally:
+        build.shutdown_pool()
+    assert (serial[0]["params"].str.contains("seed=shift")).any() and not serial[1].empty
+    _assert_same(serial, parallel)
+    _assert_same(serial, again)
+
+
+def test_parallel_runs_baselines_without_their_input_strategies_in_the_output(tmp_path):
+    ohlc = _write(tmp_path)
+    end = ohlc.index[-1] + pd.Timedelta(days=1)
+    kw = dict(strategy_names=("random_common",), costs=CostModel.free_mid(), n_random=2)
+    try:
+        serial = _run(tmp_path, end, workers=0, **kw)
+        parallel = _run(tmp_path, end, workers=2, **kw)
+    finally:
+        build.shutdown_pool()
+    assert set(serial[0]["strategy"]) == {"random_common"}
+    _assert_same(serial, parallel)
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_progress_lines_carry_done_and_total_counts(tmp_path, workers):
+    ohlc = _write(tmp_path)
+    log = tmp_path / "progress.log"
+    try:
+        _run(tmp_path, ohlc.index[100], strategy_names=("always", "filtered"), costs=CostModel.free_mid(),
+             workers=workers, progress_on=True, progress_log=log)
+    finally:
+        build.shutdown_pool()
+    lines = log.read_text().splitlines()
+    assert len(lines) == 6  # two strategies x three tickers
+    assert sorted(int(l.split("[")[1].split("/")[0]) for l in lines) == [1, 2, 3, 4, 5, 6]
+    assert all("/6]" in l and "elapsed" in l and "eta" in l for l in lines)
+    assert any(" always " in l and " XLE " in l for l in lines)
+
+
+def test_progress_is_silent_by_default(tmp_path, capsys):
+    ohlc = _write(tmp_path)
+    _run(tmp_path, ohlc.index[100], strategy_names=("always",), costs=CostModel.free_mid())
+    assert capsys.readouterr().err == ""

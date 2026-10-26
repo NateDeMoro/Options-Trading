@@ -22,3 +22,12 @@ def stub_inputs_hash(monkeypatch):
     call monkeypatch.undo() first."""
     from vrp.analysis import robustness
     monkeypatch.setattr(robustness, "inputs_hash", lambda *a, **k: "0" * 64)
+
+
+@pytest.fixture(autouse=True)
+def serial_quiet_backtest(monkeypatch, tmp_path_factory):
+    """Use so tests replay in-process and print no progress; tests of the pool or progress set them."""
+    from vrp import config
+    monkeypatch.setattr(config, "BACKTEST_WORKERS", 0)
+    monkeypatch.setattr(config, "BACKTEST_PROGRESS", False)
+    monkeypatch.setattr(config, "PROGRESS_LOG", tmp_path_factory.mktemp("progress") / "progress.log")
