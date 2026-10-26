@@ -215,17 +215,20 @@ def provenance() -> dict:
             "source_hash": source_hash()}
 
 
-def inputs_hash(chains_dir=None, underlying_dir=None, rates_path=None) -> str:
+def inputs_hash(chains_dir=None, underlying_dir=None, rates_path=None, calendar_dir=None) -> str:
     """Use for the fingerprint of the processed data a result was computed from: sha256 over the
-    chain parquet files, the underlying parquet files and the rates file (name and bytes, sorted).
+    chain parquet files, the underlying parquet files, the rates file and the trading-calendar
+    parquet files (the holiday-aware IV time reads them; name and bytes, sorted).
     Defaults are the config paths. Everything the holdout will read (including any holdout-period
     downloads) must be in place before freezing, since any change voids the freeze."""
     chains = Path(config.CHAINS if chains_dir is None else chains_dir)
     under = Path(config.RAW_UNDERLYING if underlying_dir is None else underlying_dir)
     rates = Path(config.RAW_RATES if rates_path is None else rates_path)
+    cal = Path(config.RAW_CALENDAR if calendar_dir is None else calendar_dir)
     files = [("chains", f) for f in sorted(chains.glob("*.parquet"))]
     files += [("underlying", f) for f in sorted(under.glob("*.parquet"))]
     files += [("rates", rates)] if rates.exists() else []
+    files += [("calendar", f) for f in sorted(cal.glob("*.parquet"))]
     h = hashlib.sha256()
     for kind, f in files:
         h.update(f"{kind}/{f.name}".encode() + b"\0")
@@ -280,7 +283,8 @@ def freeze(registry: Registry, spec: Spec, path, provenance_info: dict | None = 
     produced by different sources than the current ones; if a freeze record already exists at
     `path`; or if a holdout result exists at `holdout_path`. `force_refreeze=True` (the CLI's
     --force-refreeze) lifts the last two refusals only: re-freezing replaces the record and is
-    visible in `refrozen_at`.
+    visible in `refrozen_at`; the record then also carries `holdout_result_existed` and keeps every
+    replaced record in `previous_freezes` (an audit trail, oldest first).
     """
     info = provenance_info or provenance()
     require_clean(info, "freeze")
@@ -299,8 +303,12 @@ def freeze(registry: Registry, spec: Spec, path, provenance_info: dict | None = 
            "n_variants": registry.n_variants(), "grid": grid_description(),
            "provenance": info, "inputs_hash": inputs_hash(),
            "frozen_at": pd.Timestamp.now(tz="UTC").isoformat()}
+    if force_refreeze:
+        rec["holdout_result_existed"] = bool(holdout_path is not None and Path(holdout_path).exists())
     if force_refreeze and Path(path).exists():
         rec["refrozen_at"] = rec["frozen_at"]
+        prior = json.loads(Path(path).read_text())
+        rec["previous_freezes"] = [*prior.pop("previous_freezes", []), prior]
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(rec, indent=1, sort_keys=True))
     return rec

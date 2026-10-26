@@ -306,14 +306,19 @@ def test_inference_table_carries_every_pre_registered_answer(tmp_path):
     reg.record(spec, robustness.variant_metrics(d, "COMBINED"))
     reg.record(Spec(threshold=2.0), {"sharpe_filtered_daily": 0.01})
     inf = run_all.inference_table(d, reg, n_boot=50, positions=_positions(0.4))
-    assert list(inf["test"]) == ["always_vs_tbills", "filtered_vs_tbills", "skill_pooled", "skill_spy",
-                                 "filtered_minus_always", "random_rank_common_shift", "random_rank_shift"]
+    assert list(inf["test"]) == ["always_vs_tbills", "filtered_vs_tbills", "alpha_vs_always",
+                                 "alpha_vs_always_xle", "alpha_vs_always_xlf", "alpha_vs_always_xlk",
+                                 "skill_pooled", "skill_spy", "filtered_minus_always",
+                                 "random_rank_common_shift", "random_rank_shift", "alpha_rank_common_shift"]
+    al = _test_row(inf, "alpha_vs_always")
+    assert "PRIMARY" in al["note"] and al["se"] > 0 and al["se_hac"] > 0 and np.isfinite(al["beta"])
+    assert 0 < _test_row(inf, "alpha_rank_common_shift")["rank_share"] <= 1
     assert "REFERENCE" in _test_row(inf, "random_rank_common_shift")["note"]
     assert "secondary" in _test_row(inf, "random_rank_shift")["note"]
     skill_row = _test_row(inf, "skill_pooled")
     assert skill_row["estimate"] == pytest.approx(0.4, abs=0.1) and skill_row["p_value"] < 0.05
     assert bool(skill_row["passes"]) and skill_row["mde"] > 0 and skill_row["n_eff"] > 0
-    assert "PRIMARY" in skill_row["note"] and "uninformative" in _test_row(inf, "filtered_minus_always")["note"]
+    assert "supporting" in skill_row["note"] and "uninformative" in _test_row(inf, "filtered_minus_always")["note"]
     null = run_all.inference_table(d, reg, n_boot=50, positions=_positions(0.0, seed=7))
     assert not bool(_test_row(null, "skill_pooled")["passes"])
     assert {"p_block_21", "p_block_126"} <= set(run_all.inference_table(d, reg, n_boot=50, positions=_positions(0.4)).columns)
@@ -440,10 +445,14 @@ def test_holdout_reports_the_three_answers_descriptively(tmp_path, monkeypatch):
     assert [r["sample"] for r in res["skill"]] == ["pooled", "SPY"]
     assert res["skill"][0]["n_positions"] > 100
     assert "diff" in res["filtered_minus_always"] and "p_value" in res["filtered_minus_always"]  # relabelled
-    assert res["headline"].startswith("PRIMARY") and res["primary_skill"]["sample"] == "pooled"
-    assert list(res)[:2] == ["headline", "primary_skill"]  # the JSON leads with the primary skill result
+    assert res["headline"].startswith("PRIMARY") and res["supporting"]["skill_pooled"]["sample"] == "pooled"
+    assert list(res)[:3] == ["headline", "standalone_filtered", "primary_alpha"]  # standalone and alpha lead
+    assert {"total_pnl", "ann_return", "sharpe", "max_drawdown", "cvar_5", "mean_open", "sharpe_test"} \
+        <= set(res["standalone_filtered"])
+    assert {"alpha_ann", "beta", "se", "se_hac", "p_value", "ir"} <= set(res["primary_alpha"])
+    assert set(res["alpha_secondary"]["tickers"]) == {"XLE", "XLF", "XLK"}
     on_disk = json.loads((tmp_path / "h.json").read_text())
-    assert list(on_disk)[0] == "headline" and on_disk["primary_skill"]["sample"] == "pooled"
+    assert list(on_disk)[0] == "headline" and on_disk["supporting"]["skill_pooled"]["sample"] == "pooled"
 
 
 # ---- freeze lock: dirty check, inputs hash, source-hashed registry, refreeze guard ---------------
@@ -485,19 +494,22 @@ def test_provenance_clean_check_on_a_real_git_repo(tmp_path, monkeypatch):
     assert robustness.provenance()["git_dirty"] is True  # tracked change refuses
 
 
-def test_inputs_hash_covers_chains_underlying_and_rates(tmp_path, monkeypatch):
+def test_inputs_hash_covers_chains_underlying_rates_and_calendar(tmp_path, monkeypatch):
     monkeypatch.undo()  # drop the autouse stub
     for d in ("c", "u"):
         (tmp_path / d).mkdir()
     (tmp_path / "c" / "SPY.parquet").write_bytes(b"chain")
     (tmp_path / "u" / "SPY.parquet").write_bytes(b"und")
     (tmp_path / "rates.parquet").write_bytes(b"rates")
-    kw = dict(chains_dir=tmp_path / "c", underlying_dir=tmp_path / "u", rates_path=tmp_path / "rates.parquet")
+    (tmp_path / "cal").mkdir()
+    (tmp_path / "cal" / "2020.parquet").write_bytes(b"calendar")
+    kw = dict(chains_dir=tmp_path / "c", underlying_dir=tmp_path / "u", rates_path=tmp_path / "rates.parquet",
+              calendar_dir=tmp_path / "cal")
     h = robustness.inputs_hash(**kw)
     assert robustness.inputs_hash(**kw) == h and len(h) == 64
     (tmp_path / "c" / "notes.txt").write_text("not parquet")
     assert robustness.inputs_hash(**kw) == h
-    for f in ("c/SPY.parquet", "u/SPY.parquet", "rates.parquet"):
+    for f in ("c/SPY.parquet", "u/SPY.parquet", "rates.parquet", "cal/2020.parquet"):
         (tmp_path / f).write_bytes(b"changed")
         assert robustness.inputs_hash(**kw) != h
         h = robustness.inputs_hash(**kw)
@@ -544,9 +556,30 @@ def test_freeze_refuses_to_overwrite_or_follow_a_holdout_without_the_force_flag(
     assert json.loads((tmp_path / "fr.json").read_text())["frozen_at"] == first["frozen_at"]
     again = robustness.freeze(reg, Spec(), tmp_path / "fr.json", force_refreeze=True)
     assert "refrozen_at" in again and "refrozen_at" not in first
+    assert again["holdout_result_existed"] is False and "holdout_result_existed" not in first
+    assert [r["frozen_at"] for r in again["previous_freezes"]] == [first["frozen_at"]]  # the old record is kept
+    third = robustness.freeze(reg, Spec(), tmp_path / "fr.json", force_refreeze=True)
+    assert [r["frozen_at"] for r in third["previous_freezes"]] == [first["frozen_at"], again["frozen_at"]]
+    assert all("previous_freezes" not in r for r in third["previous_freezes"])
     (tmp_path / "h.json").write_text("{}")
     with pytest.raises(robustness.HoldoutError, match="holdout result exists"):
         robustness.freeze(reg, Spec(), tmp_path / "fr2.json", holdout_path=tmp_path / "h.json")
-    robustness.freeze(reg, Spec(), tmp_path / "fr2.json", holdout_path=tmp_path / "h.json", force_refreeze=True)
+    after = robustness.freeze(reg, Spec(), tmp_path / "fr2.json", holdout_path=tmp_path / "h.json",
+                              force_refreeze=True)
+    assert after["holdout_result_existed"] is True
     with pytest.raises(robustness.HoldoutError, match="holdout result exists"):
         run_all.freeze_choices(tmp_path / "r.json", tmp_path / "fr3.json", holdout_path=tmp_path / "h.json")
+
+
+def test_filtered_headline_table_reports_the_standalone_strategy(tmp_path):
+    out = run_all.run_analysis(_fake_runner, _forecasts(), _grids(), tmp_path / "t", tmp_path / "f",
+                               tmp_path / "r.json", tmp_path / "fr.json", tmp_path / "h.json",
+                               n_random=2, n_boot=30)
+    assert list(out)[1] == "filtered_headline.csv"  # written first among the tables
+    h = pd.read_csv(tmp_path / "t" / "filtered_headline.csv")
+    assert len(h) == 1
+    assert {"total_pnl", "ann_return_at_actual_exposure", "sharpe", "sharpe_p_value", "max_drawdown_at_actual_exposure",
+            "cvar_5_at_actual_exposure", "mean_open"} <= set(h.columns)
+    assert h["total_pnl"].iloc[0] > 0 and 0 < h["sharpe_p_value"].iloc[0] <= 1
+    inf = pd.read_csv(tmp_path / "t" / "inference.csv")
+    assert {"alpha_vs_always", "alpha_rank_common_shift"} <= set(inf["test"])
