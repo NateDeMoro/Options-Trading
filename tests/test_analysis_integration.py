@@ -177,10 +177,13 @@ def test_make_runner_drives_the_backtest_on_synthetic_inputs(tmp_path):
         rates_path=tmp_path / "rates.parquet", forecasts_path=tmp_path / "forecasts.parquet",
         iv30_path=tmp_path / "iv30.parquet", calendar=TradingCalendar(set(), {}))
     daily = run_fn(Spec(cost_level="zero", fill="mid"), 2)
-    assert set(daily["strategy"]) == {"always", "filtered", "random", "random_common"}
+    # only the common-shift baseline runs, as systematic monthly shifts (config.BASELINE_SHIFT_STEP)
+    assert set(daily["strategy"]) == {"always", "filtered", "random_common"}
+    shifts = daily.loc[daily["strategy"] == "random_common", "params"].unique()
+    assert len(shifts) > 0 and all("seed=shift" in p for p in shifts)
     assert (tmp_path / "scratch" / "pre" / "daily.parquet").exists()
     prim = run_all._primary_rows(daily, Spec(cost_level="zero", fill="mid"))
-    assert set(prim["strategy"]) == {"always", "filtered", "random", "random_common"}
+    assert set(prim["strategy"]) == {"always", "filtered", "random_common"}
     pos = run_fn.positions_for(Spec(cost_level="zero", fill="mid"))  # what the skill test reads
     assert set(pos["strategy"]) == {"always"} and pos["entry_band_z"].notna().all() and len(pos) > 0
 

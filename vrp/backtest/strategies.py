@@ -71,15 +71,18 @@ class ShiftedSell(Strategy):
     days a position really opens when asked (no snapshot, selection, IV or corporate-action skip);
     shifted days outside it are dropped, so no draw is ever skipped and realized entries can fall
     below the filter's. Without it, shifted days are kept only where the signal is defined.
+    `shift` (common only) fixes the shift in eligible days instead of drawing it from `seed`; the
+    full run uses systematic monthly shifts (see `systematic_shifts`).
     """
 
     def __init__(self, frame: pd.DataFrame, seed: int, pattern: dict, enterable: dict | None = None,
-                 common: bool = False):
+                 common: bool = False, shift: int | None = None):
         elig = {t: np.sort(g.loc[g["eligible"], "date"].to_numpy()) for t, g in frame.groupby("ticker")}
         union = np.unique(np.concatenate(list(elig.values()))) if elig else np.array([], dtype="datetime64[ns]")
         common_shift = None
         if common and len(union) > 1:
-            common_shift = int(np.random.default_rng([seed, 7919]).integers(1, len(union)))
+            common_shift = (shift % len(union) if shift is not None
+                            else int(np.random.default_rng([seed, 7919]).integers(1, len(union))))
         self.days = {}
         for t, days in elig.items():
             axis = union if common else days
@@ -98,3 +101,14 @@ class ShiftedSell(Strategy):
 
     def should_sell(self, ticker, date) -> bool:
         return pd.Timestamp(date) in self.days.get(ticker, ())
+
+
+def eligible_union_size(frame: pd.DataFrame) -> int:
+    """Use for the length of the common-shift axis: the union of all tickers' eligible days."""
+    return int(frame.loc[frame["eligible"], "date"].nunique())
+
+
+def systematic_shifts(n_days: int, step: int) -> list[int]:
+    """Use when choosing the common-shift baselines: every `step` eligible days, skipping shifts
+    within one step of zero in either direction (circularly), which are near-copies of the filter."""
+    return list(range(step, n_days - step + 1, step)) if step > 0 and n_days > 2 * step else []

@@ -140,3 +140,9 @@ PRIMARY_SAMPLE_START = dt.date.fromisoformat(str(np.busday_offset(
 # ignored data directory) do not make the tree dirty; tracked changes anywhere, and untracked files
 # elsewhere (vrp/, tests/, notes/ ...), still do.
 DIRTY_IGNORE_UNTRACKED = ("figures/", "data/")
+
+# Shifted-pattern baselines used by the full run: the filter's entry pattern slid by every
+# BASELINE_SHIFT_STEP trading days (one common shift across tickers), skipping shifts within one
+# step of zero in either direction (near-copies of the filter). Systematic, so no seeds.
+BASELINE_SHIFT_STEP = 21
+BASELINE_STRATEGIES = ("random_common",)  # the per-ticker shift ("random") is biased (finding #66)

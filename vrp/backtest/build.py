@@ -85,7 +85,7 @@ def combine(daily: pd.DataFrame, tickers, capital: float) -> pd.DataFrame:
 
 def run(tickers=config.TICKERS, strategy_names=("always", "filtered"), costs: CostModel | None = None,
         variant="band_z", threshold=1.0, n_random=20, hedge_every=1, capital=config.CAPITAL_PER_TICKER,
-        sizing="fixed",
+        sizing="fixed", shift_step: int | None = None,
         holdout=config.HOLDOUT_START, start=None, chains_dir=config.CHAINS, underlying_dir=config.RAW_UNDERLYING,
         rates_path=config.RAW_RATES, forecasts_path=config.FORECASTS, iv30_path=config.IV30,
         calendar: TradingCalendar | None = None, out_daily=config.DAILY_PNL,
@@ -96,7 +96,9 @@ def run(tickers=config.TICKERS, strategy_names=("always", "filtered"), costs: Co
     HOLDOUT_START so no position opened earlier contributes P&L. `sizing` is "fixed" or "inv_iv".
     Positions carry `entry_band_z` (the band_z on the entry date) for the skill test. The baseline
     strategies "random" (independent circular shifts of the filter's entry days per ticker) and
-    "random_common" (one shift across tickers) take n_random seeds each.
+    "random_common" (one shift across tickers) take n_random seeds each. With `shift_step`,
+    "random_common" instead runs one baseline per systematic shift (every `shift_step` eligible
+    days, see strategies.systematic_shifts) and n_random is ignored for it.
     """
     costs = costs or CostModel.bidask()
     calendar = calendar or load_cached_calendar()
@@ -142,7 +144,15 @@ def run(tickers=config.TICKERS, strategy_names=("always", "filtered"), costs: Co
     if "filtered" in strategy_names:
         runs.append(("filtered", f"{variant}>{threshold}", lambda: strategies.Filtered(frame)))
     for name, common in (("random", False), ("random_common", True)):
-        if name in strategy_names:
+        if name not in strategy_names:
+            continue
+        if common and shift_step:
+            shifts = strategies.systematic_shifts(strategies.eligible_union_size(frame), shift_step)
+            runs += [(name, f"{variant}>{threshold}|seed=shift{k}",
+                      lambda k=k: strategies.ShiftedSell(frame, 0, *ensure_random_inputs(), common=True,
+                                                         shift=k))
+                     for k in shifts]
+        else:
             runs += [(name, f"{variant}>{threshold}|seed={s}",
                       lambda s=s, c=common: strategies.ShiftedSell(frame, s, *ensure_random_inputs(), common=c))
                      for s in range(n_random)]
