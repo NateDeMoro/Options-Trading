@@ -9,7 +9,11 @@ a random-entry baseline. The result is reported whether it is positive or negati
 
 Code, tests and the analysis pipeline are complete. The real-data runs (pre-holdout results and the
 one-time holdout check) have not been run yet, so the results section below is empty on purpose.
-No number in the results section comes from a backtest; figures in the hypothesis and limitations text come from the third review's diagnostics.
+No number in the results section comes from a backtest. Figures quoted in the hypothesis and
+limitations text come from review diagnostics: synthetic simulations (positions held, baseline
+ranks, bootstrap calibration) and always-sell sanity runs used to verify the engine (for example
+the March 2020 model-mark share). No filtered-vs-always comparison or test statistic was computed
+before the design was finalized.
 
 ## Hypothesis (fixed before any results)
 
@@ -26,8 +30,8 @@ one-sided at 5%. The filtered strategy is band z-score above 1 (`band_z`, k=1).
 daily excess returns with a one-sided test against zero (studentized block bootstrap, Ledoit-Wolf
 2008), maximum drawdown, 5% CVaR and mean open positions. Level metrics are at actual exposure.
 
-**Primary: does the filter add value beyond being short volatility?** The filter holds about 2.6
-positions on average against about 21 for always-sell, so its raw performance mostly reflects how
+**Primary: does the filter add value beyond being short volatility?** In simulations calibrated to these ETFs the filter holds
+about 2.6 positions on average against about 21 for always-sell, so its raw performance mostly reflects how
 much volatility it sells, not whether its timing is good. The test therefore regresses the filtered
 portfolio's daily excess returns on always-sell's over the same dates,
 r_f = alpha + beta * r_a + e (`vrp/analysis/alpha.py`). Beta absorbs the filter's time in the market;
@@ -65,7 +69,7 @@ regression for each ticker and for SPY alone.
 - The filter's rank among the shifted-pattern baselines (Sharpe and final return), with the
   common-shift baseline as the reference (one shift across tickers keeps the filter's cross-ticker
   clustering); the per-ticker shift is secondary because it breaks that clustering and ranks a
-  no-skill filter near 40%.
+  no-skill filter near 40% in simulation.
 
 **Holdout** (dates from 2024-07-01): the headline metrics and the alpha regression computed once on
 the holdout, reported descriptively (sign and size, with stated low power: the holdout is a single
