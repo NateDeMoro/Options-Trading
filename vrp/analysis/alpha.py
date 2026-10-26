@@ -70,6 +70,7 @@ def bootstrap_alphas(y: np.ndarray, x: np.ndarray, n_boot: int = 2000, block: in
 
 
 def _aligned(f: pd.Series, a: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """Use for two date-indexed series as (y, x) arrays over their common dates, sorted, NaNs dropped."""
     d = pd.concat([f.rename("f"), a.rename("a")], axis=1).dropna().sort_index()
     return d["f"].to_numpy(dtype=float), d["a"].to_numpy(dtype=float)
 

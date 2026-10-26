@@ -18,8 +18,7 @@ from scipy.stats import norm
 
 from vrp import config
 from vrp.analysis import metrics as metrics_mod
-from vrp.analysis import alpha as alpha_mod
-from vrp.analysis import robustness, skill
+from vrp.analysis import alpha as alpha_mod, robustness, skill
 from vrp.analysis.metrics import sharpe
 
 EULER_GAMMA = 0.5772156649015329

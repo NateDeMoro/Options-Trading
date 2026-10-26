@@ -6,10 +6,10 @@ Volatility-selling backtest on sector ETF options (HAR-RV forecast vs implied vo
 |---|---|
 | `notes/prelimary-notes.md` | checking data-source research, known data biases, or open decisions |
 | `notes/vol-selling-backtest/plan.md` | implementing any phase; the four-phase plan and its tests |
-| `notes/findings.md`, `notes/review-fixes/plan.md`, `notes/third-review/plan.md` | checking review findings (#1-76) and their fix status, the review-fix plan, or the third-review plan (redefined pre-registered test) |
+| `notes/findings.md`, `notes/review-fixes/plan.md`, `notes/third-review/plan.md`, `notes/alpha-headline/plan.md` | checking review findings (#1-82) and their fix status, the review-fix plan, the third-review plan (redefined pre-registered test), or the alpha-headline plan (standalone headline, alpha vs always-sell as primary test) |
 | `notes/vol-selling-backtest/{understanding,existing-structure,similar-patterns}.md` | needing the goal, data facts, or layout templates behind the plan |
 | `pyproject.toml`, `uv.lock` | adding or changing dependencies (`uv add <pkg>`) |
-| `vrp/config.py` | changing tickers, dates, `HOLDOUT_START`, `SKILL_BLOCK`, `PRIMARY_SAMPLE_START` (fixed sample start from the grid's longest warm-up), snapshot time, quote filters, data paths, `OCC_ADJUSTED_ACTIONS`, `UNSCHEDULED_CLOSURES` (closure -> announcement), per-ticker margin, option fees/hedge cost or spot-expiry settings |
+| `vrp/config.py` | changing tickers, dates, `HOLDOUT_START`, `SKILL_BLOCK`, `ALPHA_BLOCK`/`ALPHA_PASS_BLOCKS`/`ALPHA_SENSITIVITY_BLOCKS`, `PRIMARY_SAMPLE_START` (fixed sample start from the grid's longest warm-up), snapshot time, quote filters, data paths, `OCC_ADJUSTED_ACTIONS`, `UNSCHEDULED_CLOSURES` (closure -> announcement), per-ticker margin, option fees/hedge cost or spot-expiry settings |
 | `vrp/data/schema.py` | changing the canonical chain table (contract for phases 2-4; update `tests/test_schema.py`) |
 | `vrp/data/fetch_options.py`, `calendar.py` | changing ThetaData downloads, caching/retries/per-call deadline, empty prior-day volume handling, trading days, `known_closes` (closures count only from announcement) or early-close snapshot time |
 | `vrp/data/fetch_underlying.py`, `fetch_rates.py` | changing yfinance OHLC, as-traded dividends (`dividends`/`dividends_adj`), corporate-action dates (`splits` + OCC-adjusted list), `spot_dividends` or the FRED T-bill rate |
