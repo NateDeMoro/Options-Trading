@@ -2,15 +2,24 @@
 
 Open when changing which variants are swept, which windows are reported, or how the registry /
 freeze guards the holdout. Every variant run is recorded in the registry (its count and the
-dispersion of its filtered-strategy daily Sharpe ratios feed the deflated Sharpe). Every sweep
+dispersion of its filtered-strategy daily Sharpe ratios feed the deflated Sharpe); only the signal x
+threshold variants count as trials (execution variants - fill, cost level, hedge frequency, sizing
+- change how a signal is traded, not which signal is chosen). Every sweep
 spec and the primary are scored on one common sample (from the latest first-entry date across
 specs, or the fixed config.PRIMARY_SAMPLE_START), so Sharpe ratios, the heatmap and the trial variance compare like with like. `freeze` stores the registry digest
-with the chosen spec; the holdout evaluation (inference.evaluate_holdout) refuses if the registry
-changed afterwards. Pre-holdout only, except the post-holdout crisis windows which stay withheld
+with the chosen spec, the git commit, a hash of vrp/config.py, a fingerprint of all sources under
+vrp/ plus pyproject.toml and uv.lock, a hash of the processed inputs (chains, underlying and rates
+files) and the grid; it refuses on a dirty tree (untracked files under figures/ and data/ are
+ignored) or without git, if any trial entry in the registry was produced by different sources
+(each entry carries its source_hash), and if a freeze record or a holdout result already exists
+unless `force_refreeze` is passed. The holdout evaluation (inference.evaluate_holdout) refuses if the
+registry, the config hash, the source fingerprint or the inputs hash changed afterwards, or the tree
+is dirty (docs, notes and tests may change). Pre-holdout only, except the post-holdout crisis windows which stay withheld
 until the holdout has been run.
 """
 import hashlib
 import json
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -28,6 +37,8 @@ THRESHOLDS = {"band_z": [0.0, 0.5, 1.0, 1.5, 2.0], "premium_z": [0.0, 0.5, 1.0, 
 FILLS = ["bidask", "fraction", "mid"]
 COST_LEVELS = {"zero": 0.0, "base": 1.0, "double": 2.0}
 HEDGE_EVERY = [1, 5]  # daily (main) and weekly
+RANDOM_STRATEGIES = ("random", "random_common")  # shifted-pattern baselines: per-ticker and common shift
+SIZINGS = ["fixed", "inv_iv"]  # fixed notional per entry (main) and notional proportional to 1 / IV
 
 
 class RegistryError(RuntimeError):
@@ -46,33 +57,47 @@ class Spec:
     fill: str = "bidask"
     cost_level: str = "base"
     hedge_every: int = 1
+    sizing: str = "fixed"  # "inv_iv": notional proportional to 1 / entry IV (robustness only)
 
     @property
     def params_prefix(self) -> str:
         """Use to match this spec's rows in the backtest output (the `params` label up to the extra)."""
         from vrp.backtest.build import params_id
-        return params_id(self.cost_model(), self.hedge_every)
+        return params_id(self.cost_model(), self.hedge_every, sizing=self.sizing)
 
     @property
     def id(self) -> str:
-        return f"{self.variant}>{self.threshold:g}|{self.fill}|cost={self.cost_level}|hedge={self.hedge_every}"
+        base = f"{self.variant}>{self.threshold:g}|{self.fill}|cost={self.cost_level}|hedge={self.hedge_every}"
+        return base if self.sizing == "fixed" else f"{base}|sizing={self.sizing}"
+
+    @property
+    def is_trial(self) -> bool:
+        """Use to tell a signal x threshold variant (a deflated-Sharpe trial) from an execution or
+        sizing variant of the primary."""
+        return spec_is_trial(asdict(self))
 
     def cost_model(self) -> CostModel:
         """Use to turn the spec's fill and cost level into the engine's cost model."""
-        m = COST_LEVELS[self.cost_level]
-        return CostModel(self.fill, config.FILL_FRACTION, config.COMMISSION_PER_CONTRACT * m,
-                         config.HEDGE_COST_BPS * m)
+        return CostModel(self.fill).scaled(COST_LEVELS[self.cost_level])
+
+
+def spec_is_trial(spec: dict) -> bool:
+    """Use for a spec dict (a registry entry's `spec`): True when it only varies signal and threshold
+    at the primary fill, cost level, hedge frequency and (default) sizing."""
+    d = asdict(PRIMARY)
+    return all(spec.get(k, d[k]) == d[k] for k in ("fill", "cost_level", "hedge_every", "sizing"))
 
 
 PRIMARY = Spec()
 
 
 def grid_specs() -> list[Spec]:
-    """Use for the sweep: signal x threshold, plus one-at-a-time fill, cost and hedge changes."""
+    """Use for the sweep: signal x threshold, plus one-at-a-time fill, cost, hedge and sizing changes."""
     out = [Spec(variant=v, threshold=k) for v in VARIANTS for k in THRESHOLDS[v]]
     out += [Spec(fill=f) for f in FILLS if f != PRIMARY.fill]
     out += [Spec(cost_level=c) for c in COST_LEVELS if c != PRIMARY.cost_level]
     out += [Spec(hedge_every=h) for h in HEDGE_EVERY if h != PRIMARY.hedge_every]
+    out += [Spec(sizing=z) for z in SIZINGS if z != PRIMARY.sizing]
     return out
 
 
@@ -86,17 +111,21 @@ class Registry:
         self.entries = json.loads(self.path.read_text()) if self.path.exists() else []
 
     def record(self, spec: Spec, result: dict) -> None:
-        """Use after every variant run, including reruns; entries are never edited or dropped."""
-        self.entries.append({"id": spec.id, "spec": asdict(spec), **result})
+        """Use after every variant run, including reruns; entries are never edited or dropped. Each
+        entry carries the source_hash of the code that produced it (freeze checks it)."""
+        self.entries.append({"id": spec.id, "spec": asdict(spec), "source_hash": source_hash(), **result})
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self.entries, indent=1, sort_keys=True))
 
     def _latest(self) -> dict:
-        """Use for the latest filtered daily Sharpe of each distinct variant tried with current code
-        (value may be NaN or None when the Sharpe was undefined). Old-format entries without the
-        field are excluded; a rerun without it replaces (and drops) the older run."""
+        """Use for the latest filtered daily Sharpe of each distinct signal x threshold trial tried
+        with current code (value may be NaN or None when the Sharpe was undefined). Execution and
+        sizing variants are not trials and are skipped. Old-format entries without the field are
+        excluded; a rerun without it replaces (and drops) the older run."""
         latest = {}
         for e in self.entries:
+            if not spec_is_trial(e.get("spec", {})):
+                continue
             latest.pop(e["id"], None)
             if "sharpe_filtered_daily" in e:
                 latest[e["id"]] = e["sharpe_filtered_daily"]
@@ -113,6 +142,16 @@ class Registry:
                 "the registry is from old code or the grid was not run - re-run the sweep "
                 "(delete the old registry first)")
         return finite
+
+    def stale_source_ids(self) -> list:
+        """Use for the ids of signal x threshold trials (latest run each) whose entry was produced by
+        sources other than the current ones, or has no source_hash (an old-format entry)."""
+        now = source_hash()
+        latest = {}
+        for e in self.entries:
+            if spec_is_trial(e.get("spec", {})):
+                latest[e["id"]] = e
+        return sorted(i for i, e in latest.items() if e.get("source_hash") != now)
 
     def n_variants(self) -> int:
         """Use for the number of distinct variants tried (the N in the deflated Sharpe): every
@@ -131,11 +170,137 @@ class Registry:
         return hashlib.sha256(json.dumps(self.entries, sort_keys=True).encode()).hexdigest()
 
 
-def freeze(registry: Registry, spec: Spec, path) -> dict:
-    """Use to lock the chosen spec and the registry state before the one holdout evaluation."""
+def source_hash() -> str:
+    """Use for the fingerprint of every input that moves a result: the sha256 over all Python
+    sources under vrp/ plus pyproject.toml and uv.lock (relative path and bytes, in sorted order).
+    Docs, notes and tests are outside it, so they may change after the freeze."""
+    files = sorted(f for f in (config.ROOT / "vrp").rglob("*.py") if "__pycache__" not in f.parts)
+    files += [config.ROOT / "pyproject.toml", config.ROOT / "uv.lock"]
+    h = hashlib.sha256()
+    for f in files:
+        if f.exists():
+            h.update(f.relative_to(config.ROOT).as_posix().encode() + b"\0" + f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return h.hexdigest()
+
+
+def is_dirty(status: str) -> bool:
+    """Use for the clean-tree check on `git status --porcelain --untracked-files=all` output: True
+    when any tracked file changed or any untracked file sits outside config.DIRTY_IGNORE_UNTRACKED
+    (generated figures/ and data/ outputs are ignored; untracked source such as vrp/ is not)."""
+    for line in status.splitlines():
+        if not line.strip():
+            continue
+        path = line[3:].strip().strip('"')
+        if line.startswith("??") and path.startswith(tuple(config.DIRTY_IGNORE_UNTRACKED)):
+            continue
+        return True
+    return False
+
+
+def provenance() -> dict:
+    """Use for the audit trail of the code that produced a freeze: the git commit (recorded for
+    reference only) and whether the working tree had uncommitted changes (None when git is
+    unavailable; untracked figures/ and data/ outputs do not count), the sha256 of vrp/config.py (every parameter that moves a result) and the
+    source fingerprint of all of vrp/ plus the dependency files."""
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", str(config.ROOT), *args], capture_output=True, text=True,
+                                  check=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+    commit, status = git("rev-parse", "HEAD"), git("status", "--porcelain", "--untracked-files=all")
+    return {"git_commit": commit.strip() if commit else None,
+            "git_dirty": None if status is None else is_dirty(status),
+            "config_hash": hashlib.sha256((config.ROOT / "vrp" / "config.py").read_bytes()).hexdigest(),
+            "source_hash": source_hash()}
+
+
+def inputs_hash(chains_dir=None, underlying_dir=None, rates_path=None) -> str:
+    """Use for the fingerprint of the processed data a result was computed from: sha256 over the
+    chain parquet files, the underlying parquet files and the rates file (name and bytes, sorted).
+    Defaults are the config paths. Everything the holdout will read (including any holdout-period
+    downloads) must be in place before freezing, since any change voids the freeze."""
+    chains = Path(config.CHAINS if chains_dir is None else chains_dir)
+    under = Path(config.RAW_UNDERLYING if underlying_dir is None else underlying_dir)
+    rates = Path(config.RAW_RATES if rates_path is None else rates_path)
+    files = [("chains", f) for f in sorted(chains.glob("*.parquet"))]
+    files += [("underlying", f) for f in sorted(under.glob("*.parquet"))]
+    files += [("rates", rates)] if rates.exists() else []
+    h = hashlib.sha256()
+    for kind, f in files:
+        h.update(f"{kind}/{f.name}".encode() + b"\0")
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def require_clean(info: dict, when: str) -> None:
+    """Use before freezing and before the holdout: raises HoldoutError unless git is available, the
+    commit is known and the working tree is clean (so the fingerprints describe committed code)."""
+    if not info.get("git_commit") or info.get("git_dirty") is not False:
+        raise HoldoutError(f"cannot {when}: the git commit is unavailable or the working tree is dirty "
+                           f"(commit={info.get('git_commit')}, dirty={info.get('git_dirty')}); commit first")
+
+
+def grid_description() -> dict:
+    """Use for the registered grid as stored in the freeze record: every spec plus the axes."""
+    return {"specs": [asdict(s) for s in grid_specs()], "thresholds": THRESHOLDS, "fills": FILLS,
+            "cost_levels": COST_LEVELS, "hedge_every": HEDGE_EVERY, "sizings": SIZINGS}
+
+
+def check_provenance(rec: dict) -> None:
+    """Use before the holdout run: raises HoldoutError unless git is available and the tree is clean,
+    and the vrp/config.py hash and the source fingerprint match the frozen ones. Commits that only
+    touch docs, notes or tests do not void the holdout; a record without provenance is refused. The
+    hash of the processed inputs (inputs_hash) must match too."""
+    frozen = rec.get("provenance")
+    if not frozen:
+        raise HoldoutError("the freeze record has no provenance (config hash, source hash); re-freeze")
+    now = provenance()
+    require_clean(now, "run the holdout")
+    if not rec.get("inputs_hash"):
+        raise HoldoutError("the freeze record has no inputs hash; re-freeze")
+    if rec["inputs_hash"] != inputs_hash():
+        raise HoldoutError("the processed inputs (chains, underlying, rates) changed after freezing; "
+                           "the holdout is void")
+    for key, what in (("config_hash", "vrp/config.py hash"), ("source_hash", "vrp source fingerprint")):
+        if frozen.get(key) != now[key]:
+            raise HoldoutError(f"{what} changed after freezing ({frozen.get(key)} -> {now[key]}); "
+                               "the holdout is void")
+
+
+def freeze(registry: Registry, spec: Spec, path, provenance_info: dict | None = None,
+           holdout_path=None, force_refreeze: bool = False) -> dict:
+    """Use to lock the chosen spec, the registry state, the code (commit, dirty flag, config hash),
+    the processed inputs (inputs_hash) and the grid before the one holdout evaluation.
+
+    Refuses on a dirty tree or without git; if any signal x threshold trial in the registry was
+    produced by different sources than the current ones; if a freeze record already exists at
+    `path`; or if a holdout result exists at `holdout_path`. `force_refreeze=True` (the CLI's
+    --force-refreeze) lifts the last two refusals only: re-freezing replaces the record and is
+    visible in `refrozen_at`.
+    """
+    info = provenance_info or provenance()
+    require_clean(info, "freeze")
+    if not force_refreeze:
+        if Path(path).exists():
+            raise HoldoutError(f"a freeze record already exists ({path}); pass force_refreeze "
+                               "(--force-refreeze) to replace it")
+        if holdout_path is not None and Path(holdout_path).exists():
+            raise HoldoutError(f"a holdout result exists ({holdout_path}); freezing now would "
+                               "follow the result - pass force_refreeze (--force-refreeze) to override")
+    stale = registry.stale_source_ids()
+    if stale:
+        raise HoldoutError(f"{len(stale)} registry trials were produced by different sources than the "
+                           f"current ones (e.g. {stale[0]}); re-run the sweep on a fresh registry")
     rec = {"spec": asdict(spec), "registry_digest": registry.digest(),
-           "n_variants": registry.n_variants(),
+           "n_variants": registry.n_variants(), "grid": grid_description(),
+           "provenance": info, "inputs_hash": inputs_hash(),
            "frozen_at": pd.Timestamp.now(tz="UTC").isoformat()}
+    if force_refreeze and Path(path).exists():
+        rec["refrozen_at"] = rec["frozen_at"]
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(rec, indent=1, sort_keys=True))
     return rec
@@ -235,16 +400,22 @@ CRISIS_WINDOWS = [
 
 
 def _window_stats(g: pd.DataFrame) -> dict:
-    """Use for one series' rows inside a crisis window: days, total return, worst day, drawdown."""
+    """Use for one series' rows inside a crisis window: days, total return, worst day, drawdown,
+    mean open positions (the exposure behind those levels) and the share of open legs marked by
+    the model rather than a quote (strikes outside the downloaded window or unusable quotes)."""
     r = g.sort_values("date")["ret_excess"]
     dd, _ = metrics.max_drawdown(r)
+    legs = float(g["n_open_legs"].sum()) if "n_open_legs" in g else float("nan")
+    marks = float(g["n_model_marks"].sum()) if "n_model_marks" in g else float("nan")
     return {"n_days": len(g), "total_return": float(r.sum()), "worst_day": float(r.min()),
-            "max_drawdown": dd}
+            "max_drawdown": dd, "mean_open": float(g["n_open"].mean()) if "n_open" in g else float("nan"),
+            "model_mark_share": marks / legs if legs > 0 else float("nan")}
 
 
 def crisis_table(daily: pd.DataFrame, holdout_done: bool = False, ticker: str = "COMBINED"
                  ) -> pd.DataFrame:
-    """Use for per-window excess return, worst day and drawdown by strategy.
+    """Use for per-window excess return, worst day and drawdown by strategy, with mean open
+    positions and the model-mark share of open legs next to them (levels are at actual exposure).
 
     Windows after HOLDOUT_START are withheld unless `holdout_done`; pre-holdout windows never
     include a post-holdout date.
@@ -258,8 +429,8 @@ def crisis_table(daily: pd.DataFrame, holdout_done: bool = False, ticker: str = 
         if not post:
             hi = min(hi, pd.Timestamp(config.HOLDOUT_START) - pd.Timedelta(days=1))
         for name, g in d[d["date"].between(lo, hi)].groupby("strategy"):
-            draws = [x for _, x in g.groupby("params")] if name == "random" else [g]
+            draws = [x for _, x in g.groupby("params")] if name in RANDOM_STRATEGIES else [g]
             per = pd.DataFrame([_window_stats(x) for x in draws])  # random: median over its draws
             rows.append({"window": label, "strategy": name, **per.median().to_dict()})
     return pd.DataFrame(rows, columns=["window", "strategy", "n_days", "total_return",
-                                       "worst_day", "max_drawdown"])
+                                       "worst_day", "max_drawdown", "mean_open", "model_mark_share"])

@@ -121,3 +121,40 @@ def test_deflated_sharpe_no_longer_contradicts_the_bootstrap_when_skipped_trades
     assert wrong["dsr"] < 0.5 < 0.95 < right["dsr"]
     assert right["sr_daily"] == pytest.approx(filtered.mean() / filtered.std(ddof=1))
     assert right["n_trials"] == 10
+
+
+def test_sharpe_vs_zero_detects_positive_mean_and_not_noise():
+    good = _noise(1500, seed=2) + 0.002
+    out = inference.bootstrap_sharpe_vs_zero(good, n_boot=300, seed=1)
+    assert out["diff"] == pytest.approx(good.mean() / good.std(ddof=1) * np.sqrt(252))
+    assert out["p_value"] < 0.05 and out["ci_low_1s"] > 0
+    null = inference.bootstrap_sharpe_vs_zero(_noise(1500, seed=3), n_boot=300, seed=1)
+    assert null["p_value"] > 0.05 and null["ci_low"] < 0 < null["ci_high"]
+
+
+def test_studentized_test_is_calibrated_on_fat_tailed_returns():
+    rejects = 0
+    for seed in range(80):
+        r = pd.Series(np.random.default_rng(seed).standard_t(3, 250) * 0.01,
+                      index=pd.bdate_range("2019-01-02", periods=250))
+        rejects += inference.bootstrap_sharpe_vs_zero(r, n_boot=100, seed=seed)["p_value"] < 0.05
+    assert rejects / 80 <= 0.14  # nominal 5%; the percentile bootstrap ran 13-29% over-confident
+
+
+def test_effective_sample_size_is_n_for_independent_returns_and_smaller_when_autocorrelated():
+    iid = _noise(1500, seed=4)
+    out = inference.bootstrap_sharpe_vs_zero(iid, n_boot=300, seed=1)
+    assert 0.6 * 1500 < out["n_eff"] < 1.6 * 1500 and out["n_obs"] == 1500
+    ar = pd.Series(_ar1(0.6, n=1500, seed=5) * 0.01, index=iid.index) + 0.0003
+    out_ar = inference.bootstrap_sharpe_vs_zero(ar, n_boot=300, seed=1)
+    assert out_ar["n_eff"] < 0.7 * 1500 and out_ar["se"] > 0 and out_ar["se_hac"] > 0
+
+
+def test_deflated_sharpe_uses_the_effective_sample_size():
+    rng = np.random.default_rng(0)
+    r = pd.Series(rng.normal(0.0006, 0.01, 1500))
+    full = inference.deflated_from_series(r, 10, 0.0001)
+    cut = inference.deflated_from_series(r, 10, 0.0001, n_eff=300)
+    assert full["dsr_n_obs"] == 1500 and cut["dsr_n_obs"] == 300
+    assert cut["dsr"] < full["dsr"]
+    assert inference.deflated_from_series(r, 10, 0.0001, n_eff=5000)["dsr_n_obs"] == 1500  # capped at n

@@ -79,3 +79,32 @@ def refetch_suspect_days(client, ticker: str, days, cal: TradingCalendar,
                 new.replace(path)
         results.append(res)
     return results
+
+
+def strike_adjustment_dates(chain: pd.DataFrame, min_strikes: int = 3) -> pd.DataFrame:
+    """Use to surface unknown OCC strike adjustments in a canonical chain (diagnostic, read-only).
+
+    Flags (date, expiration) where an expiry quoted on two consecutive snapshot days has no strike
+    in common between them (every existing strike moved, as when the OCC cuts strikes for a
+    special distribution). Compare the flagged dates with config.OCC_ADJUSTED_ACTIONS and splits;
+    anything unexplained is a corporate action the pipeline does not know about.
+    """
+    rows = []
+    days = sorted(chain["date"].unique())
+    by = {d: g.groupby("expiration")["strike"].agg(lambda x: set(x.unique())) for d, g in chain.groupby("date")}
+    for prev, cur in zip(days[:-1], days[1:]):
+        for exp in by[prev].index.intersection(by[cur].index):
+            a, b = by[prev][exp], by[cur][exp]
+            if len(a) >= min_strikes and len(b) >= min_strikes and not (a & b):
+                rows.append({"date": pd.Timestamp(cur), "expiration": pd.Timestamp(exp),
+                             "n_before": len(a), "n_after": len(b)})
+    return pd.DataFrame(rows, columns=["date", "expiration", "n_before", "n_after"])
+
+
+def unexplained_strike_adjustments(chain: pd.DataFrame, ticker: str, ohlc: pd.DataFrame) -> pd.DataFrame:
+    """Use to list strike-adjustment flags on dates that are neither a split/distribution in the
+    underlying's splits column nor in config.OCC_ADJUSTED_ACTIONS."""
+    from vrp.data.fetch_underlying import corporate_action_dates
+    flagged = strike_adjustment_dates(chain)
+    known = corporate_action_dates(ohlc, ticker)
+    return flagged[~flagged["date"].isin(known)].reset_index(drop=True)

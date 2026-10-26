@@ -16,6 +16,39 @@ OPTION_START = dt.date(2016, 1, 1)
 UNDERLYING_START = dt.date(1998, 12, 1)
 # Every date on or after this is locked; only the phase 4 holdout step may read it.
 HOLDOUT_START = dt.date(2024, 7, 1)
+# Skill test (vrp.analysis.skill): bootstrap block length in entry dates, pre-registered at 63
+# (about one holding period of ~30 days and the persistence of volatility regimes, with margin).
+# The slope's p-value is reported at 21, 63 and 126. Pass rule (pre-registered): one-sided p < 0.05 at
+# BOTH 63 and 126 (a very persistent regime can make 63 alone over-reject); 21 is a reported
+# sensitivity only and never decides pass/fail.
+SKILL_BLOCK = 63
+SKILL_SENSITIVITY_BLOCKS = (21, 126)  # extra p-value columns (p_block_21, p_block_126)
+SKILL_PASS_BLOCKS = (63, 126)  # the pass rule needs p < SKILL_ALPHA at each of these
+SKILL_ALPHA = 0.05
+
+# Special distributions the OCC handled by adjusting option strikes (yfinance records them only as
+# a dividend). Each is a corporate action for the engine (no entry crosses it, open straddles close
+# the day before) and its amount is never added back to the forward in the 15:45 spot back-out:
+# the strikes fell by `strike_adjustment`, so option prices never embed the distribution. The hedge
+# still receives it as cash. Add any new one the strike-adjustment detector
+# (vrp.data.suspect.strike_adjustment_dates) flags.
+OCC_ADJUSTED_ACTIONS = {
+    # XLE 2019-12-30: $1.791 special distribution, strikes reduced by $1.79 (e.g. 53 -> 51.21)
+    "XLE": [{"ex_date": dt.date(2019, 12, 30), "strike_adjustment": 1.79, "distribution": 1.791}],
+}
+
+# Unscheduled full-day market closures: closure date -> the date it was announced. The IV30
+# trading-day count treats a closure as a holiday only on snapshot dates on or after its announcement
+# (before that nobody knew the market would be shut). Sources: 2018-12-05 (national day of mourning
+# for President G.H.W. Bush, who died 2018-12-01; NYSE and Nasdaq announced the closure that
+# weekend, 2018-12-01); 2025-01-09 (national day of mourning for President Carter: proclamation
+# "Announcing the Death of James Earl Carter, Jr." signed 2024-12-29, Federal Register 2025-01-03;
+# NYSE and Nasdaq announced the closure on the next business day, 2024-12-30 - the exchange notice
+# date was not checked against the exchange's own page, so re-verify before relying on it).
+UNSCHEDULED_CLOSURES = {
+    dt.date(2018, 12, 5): dt.date(2018, 12, 1),
+    dt.date(2025, 1, 9): dt.date(2024, 12, 30),
+}
 
 SNAPSHOT_TIME = dt.time(15, 45)  # minute boundary; sub-minute times can hang the vendor client
 EARLY_CLOSE_OFFSET_MIN = 15  # snapshot is this many minutes before the scheduled close
@@ -48,6 +81,8 @@ RESULTS = DATA / "results"
 # Phase 2: vol model and signal
 TRADING_DAYS = 252  # annualization for realized vol
 DAYS_PER_YEAR = 365  # calendar-day year used for option time to expiry (matches quality.py)
+SPOT_MIN_DTE = 7  # expiries inside this many calendar days carry early-exercise noise: not used for the spot
+SPOT_N_EXPIRIES = 3  # the 15:45 spot is the median over this many nearest eligible expiries
 IV_TARGET_DAYS = 30  # constant-maturity implied vol horizon, calendar days
 HAR_HORIZON = 21  # trading days in the forward realized-vol target
 HAR_MIN_TRAIN_ROWS = 756  # three years of trading days before the first forecast
@@ -68,11 +103,15 @@ MAX_ENTRY_DTE = 45
 CONTRACT_MULTIPLIER = 100
 CAPITAL_PER_TICKER = 1_000_000.0  # fixed capital base per ticker
 ENTRIES_PER_CAPITAL = 21  # ladder depth: each entry's notional is capital / this
-COMMISSION_PER_CONTRACT = 0.65  # per option contract per leg, entry only
-HEDGE_COST_BPS = 1.0  # basis points of traded hedge notional
+COMMISSION_PER_CONTRACT = 0.65  # per option contract per leg, entry only (a buy-back pays fees, not this)
+OPTION_FEE_PER_CONTRACT = 0.10  # exchange + OCC + ORF fees per contract per leg, on entry and any buy-back
+HEDGE_SPREAD_PER_SHARE = 0.01  # share-trade spread in dollars (1 cent); half is paid per share traded
+HEDGE_COMMISSION_PER_SHARE = 0.0035  # per share traded; hedge cost in bps follows from the price
 FILL_FRACTION = 0.5  # share of the half-spread paid in the "fraction" fill mode
 MARGIN_PCT = 0.20  # CBOE naked-equity-option requirement: share of the underlying ...
+MARGIN_PCT_BY_TICKER = {"SPY": 0.15}  # ... 15% for broad-based index ETF options (SPY); sector ETFs use 20%
 MARGIN_MIN_PCT = 0.10  # ... and the floor for out-of-the-money options
+IV_SIZING_REFERENCE = 0.20  # robustness sizing: notional scales by this / entry IV (1.0 at 20% vol)
 COMBINED_TICKERS = ["XLE", "XLF", "XLK"]  # equal-capital primary portfolio (SPY reported alone)
 DAILY_PNL = RESULTS / "daily_pnl.parquet"
 POSITIONS = RESULTS / "positions.parquet"
@@ -90,3 +129,8 @@ SIGNAL_WARMUP_DAYS = max(math.ceil(PREMIUM_MIN_FRAC * PREMIUM_WINDOW) - 1, BAND_
 HOLIDAY_ALLOWANCE_DAYS = 10
 PRIMARY_SAMPLE_START = dt.date.fromisoformat(str(np.busday_offset(
     OPTION_START.isoformat(), SIGNAL_WARMUP_DAYS + HOLIDAY_ALLOWANCE_DAYS, roll="forward")))
+
+# Freeze/holdout clean-tree check: untracked files under these prefixes (generated figures and the
+# ignored data directory) do not make the tree dirty; tracked changes anywhere, and untracked files
+# elsewhere (vrp/, tests/, notes/ ...), still do.
+DIRTY_IGNORE_UNTRACKED = ("figures/", "data/")

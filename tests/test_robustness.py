@@ -31,7 +31,9 @@ def test_spec_ids_are_unique_and_stable():
 
 def test_cost_levels_map_to_cost_models():
     assert Spec(cost_level="zero").cost_model().commission_per_contract == 0.0
-    assert Spec(cost_level="double").cost_model().hedge_bps == 2 * config.HEDGE_COST_BPS
+    double = Spec(cost_level="double").cost_model()
+    assert double.hedge_bps_at(50.0) == pytest.approx(2 * Spec().cost_model().hedge_bps_at(50.0))
+    assert double.option_fee_per_contract == 2 * config.OPTION_FEE_PER_CONTRACT
     assert Spec(fill="mid").cost_model().fill_mode == "mid"
 
 
@@ -184,7 +186,7 @@ def test_holdout_runs_once_on_frozen_choice(tmp_path):
 
     res = inference.evaluate_holdout(tmp_path / "freeze.json", tmp_path / "registry.json", run_fn,
                                      tmp_path / "holdout.json", n_boot=50)
-    assert seen == [Spec()] and res["n_obs"] > 0 and "p_value" in res
+    assert seen == [Spec()] and res["filtered_minus_always"]["n_obs"] > 0 and "p_value" in res["filtered_minus_always"]
     assert res["start"] >= str(config.HOLDOUT_START)
     with pytest.raises(HoldoutError, match="already"):
         inference.evaluate_holdout(tmp_path / "freeze.json", tmp_path / "registry.json", run_fn,
@@ -223,3 +225,52 @@ def test_primary_sample_start_is_a_fixed_config_constant_from_the_longest_warmup
     got = np.busday_count(first, np.datetime64(config.PRIMARY_SAMPLE_START))
     assert got == config.SIGNAL_WARMUP_DAYS + config.HOLIDAY_ALLOWANCE_DAYS
     assert config.PRIMARY_SAMPLE_START < config.HOLDOUT_START
+
+
+def test_only_signal_threshold_variants_are_deflated_sharpe_trials():
+    assert Spec().is_trial and Spec(variant="ratio", threshold=1.2).is_trial
+    for other in (Spec(fill="mid"), Spec(cost_level="double"), Spec(hedge_every=5), Spec(sizing="inv_iv")):
+        assert not other.is_trial
+    g = robustness.grid_specs()
+    assert sum(s.is_trial for s in g) == 20 and Spec(sizing="inv_iv") in g
+    assert Spec(sizing="inv_iv").id != Spec().id and Spec().id.endswith("hedge=1")  # old ids unchanged
+    assert Spec(sizing="inv_iv").params_prefix.endswith("|sizing=inv_iv")
+    assert "sizing" not in Spec().params_prefix
+
+
+def test_registry_counts_and_deviates_over_trials_only(tmp_path):
+    reg = robustness.Registry(tmp_path / "r.json")
+    reg.record(Spec(threshold=0.0), {"sharpe_filtered_daily": 0.01})
+    reg.record(Spec(threshold=1.0), {"sharpe_filtered_daily": 0.03})
+    reg.record(Spec(fill="mid"), {"sharpe_filtered_daily": 0.5})  # execution variants are not trials
+    reg.record(Spec(sizing="inv_iv"), {"sharpe_filtered_daily": -0.5})
+    reg.record(Spec(hedge_every=5), {"sharpe_filtered_daily": 0.9})
+    assert reg.n_variants() == 2
+    assert reg.trial_variance() == pytest.approx(np.var([0.01, 0.03], ddof=1))
+    # old-format entries (no sizing key in the stored spec) still count as trials at the default sizing
+    reg.entries.append({"id": "legacy", "spec": {"variant": "ratio", "threshold": 1.1, "fill": "bidask",
+                                                 "cost_level": "base", "hedge_every": 1},
+                        "sharpe_filtered_daily": 0.02})
+    assert reg.n_variants() == 3
+
+
+def test_crisis_table_reports_mean_open_and_the_model_mark_share():
+    idx = pd.bdate_range("2020-03-02", "2020-03-31")
+    n = len(idx)
+    d = pd.DataFrame({"date": idx, "ticker": "COMBINED", "strategy": "always", "params": "p",
+                      "ret_excess": 0.001, "n_open": 10, "n_open_legs": 20,
+                      "n_model_marks": [10] * (n // 2) + [0] * (n - n // 2)})
+    row = robustness.crisis_table(d).iloc[0]
+    assert row["mean_open"] == 10
+    assert row["model_mark_share"] == pytest.approx(10 * (n // 2) / (20 * n))
+    no_cols = robustness.crisis_table(d.drop(columns=["n_open_legs", "n_model_marks", "n_open"]))
+    assert np.isnan(no_cols.iloc[0]["model_mark_share"]) and np.isnan(no_cols.iloc[0]["mean_open"])
+
+
+def test_crisis_table_medians_both_shifted_baselines():
+    idx = pd.bdate_range("2020-03-02", "2020-03-31")
+    frames = [pd.DataFrame({"date": idx, "ticker": "COMBINED", "strategy": name, "params": f"p|seed={s}",
+                            "ret_excess": 0.001 * (s + 1)}) for name in ("random", "random_common") for s in range(3)]
+    t = robustness.crisis_table(pd.concat(frames, ignore_index=True))
+    for name in ("random", "random_common"):
+        assert t[t["strategy"] == name].iloc[0]["total_return"] == pytest.approx(0.002 * len(idx))  # median draw

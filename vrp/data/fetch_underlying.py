@@ -44,14 +44,32 @@ def read_cached(path) -> pd.DataFrame:
     return df
 
 
-def corporate_action_dates(df: pd.DataFrame) -> pd.DatetimeIndex:
-    """Use for the dates of splits and distributions yfinance records as a split ratio.
+def occ_adjusted_dates(ticker: str | None) -> pd.DatetimeIndex:
+    """Use for the ex-dates of the ticker's OCC-adjusted distributions (config.OCC_ADJUSTED_ACTIONS)."""
+    acts = config.OCC_ADJUSTED_ACTIONS.get(ticker, []) if ticker else []
+    return pd.DatetimeIndex([pd.Timestamp(a["ex_date"]) for a in acts])
+
+
+def corporate_action_dates(df: pd.DataFrame, ticker: str | None = None) -> pd.DatetimeIndex:
+    """Use for the dates of splits and distributions after which old option contracts do not continue.
 
     Options on the old contract stop trading across these (XLE/XLK 2:1 on 2025-12-05, XLF's
-    2016-09-19 XLRE distribution recorded as 1.231).
+    2016-09-19 XLRE distribution recorded as 1.231), plus the ticker's OCC-adjusted distributions
+    from config (XLE 2019-12-30, where yfinance shows only a dividend).
     """
-    s = df["splits"].fillna(0.0)
-    return pd.DatetimeIndex(df.index[(s != 0) & (s != 1.0)])
+    s = df["splits"].fillna(0.0) if "splits" in df else pd.Series(0.0, index=df.index)
+    found = pd.DatetimeIndex(df.index[(s != 0) & (s != 1.0)])
+    return found.union(occ_adjusted_dates(ticker))
+
+
+def spot_dividends(dividends: pd.Series, ticker: str | None) -> pd.Series:
+    """Use for the dividends to add back when backing the spot out of a forward.
+
+    Drops the ticker's OCC-adjusted distributions: the strikes were cut instead, so option prices
+    do not embed them. (The hedge still receives them as cash; use the full series for that.)
+    """
+    skip = occ_adjusted_dates(ticker)
+    return dividends[~dividends.index.isin(skip)] if len(skip) else dividends
 
 
 def _download(ticker: str) -> pd.DataFrame:

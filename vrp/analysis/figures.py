@@ -2,7 +2,7 @@
 
 Open when changing a figure or its inputs. Every function takes data frames and an output path and
 returns the path; nothing reads data/ here (run_all does). Cumulative curves are running sums of
-daily excess return on the fixed capital base. Output PNGs are derived, not vendor data.
+daily excess return on the fixed capital base, at actual exposure unless marked volatility-matched. Output PNGs are derived, not vendor data.
 """
 from pathlib import Path
 
@@ -13,6 +13,9 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
+from vrp.analysis import metrics  # noqa: E402
+
+BASELINE = "random_common"  # the reference baseline: one circular shift common to all tickers
 COLORS = {"filtered": "#0072B2", "always": "#D55E00", "random": "#7f7f7f"}
 
 
@@ -31,39 +34,74 @@ def _series(daily: pd.DataFrame, strategy: str, ticker: str = "COMBINED") -> pd.
     return d.groupby("date")["ret_excess"].sum().sort_index()
 
 
-def random_band(daily: pd.DataFrame, ticker: str = "COMBINED", q=(0.05, 0.95)):
-    """Use for the (low, median, high) cumulative-return band across the random-sell draws."""
-    d = daily[(daily["strategy"] == "random") & (daily["ticker"] == ticker)]
+def _random_paths(daily: pd.DataFrame, ticker: str, strategy: str = BASELINE) -> pd.DataFrame:
+    """Cumulative excess return of each random draw (columns) by date (rows)."""
+    d = daily[(daily["strategy"] == strategy) & (daily["ticker"] == ticker)]
     wide = d.pivot_table(index="date", columns="params", values="ret_excess", aggfunc="sum").sort_index()
-    cum = wide.cumsum()
-    return cum.quantile(q[0], axis=1), cum.median(axis=1), cum.quantile(q[1], axis=1)
+    return wide.cumsum()
+
+
+def random_band(daily: pd.DataFrame, ticker: str = "COMBINED", coverage: float = 0.90,
+                strategy: str = BASELINE):
+    """Use for the (low, median, high) path-calibrated band of the shifted-pattern draws (the
+    common-shift baseline by default: one shift for all tickers keeps the filter's cross-ticker
+    clustering, so a no-skill filter sits mid-band).
+
+    The band is median +/- c x (pointwise spread), with c the `coverage` quantile of each whole
+    path's largest standardized distance from the median, so `coverage` of the draws stay inside
+    for their entire length (a pointwise 5-95% band is left by most paths somewhere, so a curve
+    crossing it means nothing).
+    """
+    cum = _random_paths(daily, ticker, strategy)
+    med = cum.median(axis=1)
+    sd = cum.std(axis=1, ddof=1)
+    z = cum.sub(med, axis=0).abs().div(sd.where(sd > 1e-12), axis=0)
+    c = float(np.nanquantile(z.max(axis=0, skipna=True).to_numpy(), coverage))
+    return med - c * sd, med, med + c * sd
+
+
+def random_final_rank(daily: pd.DataFrame, value: float, ticker: str = "COMBINED",
+                      strategy: str = BASELINE) -> float:
+    """Use for the share of random draws whose final cumulative return is at or above `value`
+    (with the +1 correction, so never exactly zero)."""
+    final = _random_paths(daily, ticker, strategy).iloc[-1] if len(_random_paths(daily, ticker, strategy)) else []
+    return float((1 + np.sum(np.asarray(final) >= value)) / (1 + len(final)))
 
 
 def plot_equity(daily: pd.DataFrame, path, ticker: str = "COMBINED") -> Path:
-    """Use for cumulative excess return of filtered vs always-sell with the random-sell 5-95% band."""
+    """Use for cumulative excess return of filtered vs always-sell at actual exposure, the filtered
+    curve scaled to always-sell's volatility (dashed), and the common-shift baseline's path-calibrated band."""
     fig, ax = plt.subplots(figsize=(9, 4.5))
-    if (daily["strategy"] == "random").any():
+    if (daily["strategy"] == BASELINE).any():
         lo, med, hi = random_band(daily, ticker)
-        ax.fill_between(lo.index, lo, hi, color=COLORS["random"], alpha=0.25, label="random-sell 5-95%")
-        ax.plot(med.index, med, color=COLORS["random"], lw=1, label="random-sell median")
-    for name in ("always", "filtered"):
-        s = _series(daily, name, ticker).cumsum()
-        ax.plot(s.index, s, color=COLORS[name], lw=1.6, label=f"{name}-sell" if name == "always" else name)
+        ax.fill_between(lo.index, lo, hi, color=COLORS["random"], alpha=0.25,
+                        label="common-shift baseline band (90% of whole paths inside)")
+        ax.plot(med.index, med, color=COLORS["random"], lw=1, label="common-shift baseline median")
+    always, filt = _series(daily, "always", ticker), _series(daily, "filtered", ticker)
+    for name, s in (("always", always), ("filtered", filt)):
+        c = s.cumsum()
+        ax.plot(c.index, c, color=COLORS[name], lw=1.6, label=f"{name}-sell" if name == "always" else name)
+    va, vf = metrics.ann_vol(always), metrics.ann_vol(filt)
+    if np.isfinite(va) and np.isfinite(vf) and vf > 1e-15:
+        sc = (filt * (va / vf)).cumsum()
+        ax.plot(sc.index, sc, color=COLORS["filtered"], lw=1.1, ls="--",
+                label=f"filtered scaled to always-sell volatility (x{va / vf:.1f})")
     ax.set_ylabel("cumulative excess return (share of capital)")
-    ax.set_title(f"Equity curves, {ticker}")
-    ax.legend(frameon=False)
+    ax.set_title(f"Equity curves, {ticker} (solid: actual exposure)")
+    ax.legend(frameon=False, fontsize=8)
     return _save(fig, path)
 
 
 def plot_drawdowns(daily: pd.DataFrame, path, ticker: str = "COMBINED") -> Path:
-    """Use for underwater curves (distance from the running peak) of filtered vs always-sell."""
+    """Use for underwater curves (distance from the running peak) of filtered vs always-sell, at
+    actual exposure (a part-time strategy has shallower drawdowns only because it holds less)."""
     fig, ax = plt.subplots(figsize=(9, 3.5))
     for name in ("always", "filtered"):
         eq = _series(daily, name, ticker).cumsum()
         dd = eq - np.maximum.accumulate(np.maximum(eq.to_numpy(), 0.0))
         ax.plot(eq.index, dd, color=COLORS[name], lw=1.4, label=name)
-    ax.set_ylabel("drawdown (share of capital)")
-    ax.set_title(f"Drawdowns, {ticker}")
+    ax.set_ylabel("drawdown at actual exposure (share of capital)")
+    ax.set_title(f"Drawdowns at actual exposure, {ticker}")
     ax.legend(frameon=False)
     return _save(fig, path)
 

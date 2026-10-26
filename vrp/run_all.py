@@ -2,12 +2,18 @@
 
 Run: uv run python -m vrp.run_all [--from-stage data|vol|analysis] [--n-random 1000]
      [--freeze] [--run-holdout]
+Pre-registered hypothesis (README "Hypothesis"): answer 1 always-sell beats T-bills, answer 2 the
+filtered strategy beats T-bills (studentized block bootstrap, one-sided), answer 3 (primary) the
+signal picks better trades (vrp.analysis.skill: return on premium on entry band_z, pooled with
+ticker fixed effects, inverse-variance ticker weights, date-block bootstrap; passes at one-sided
+p < 0.05 at both the 63- and the 126-date block).
 Open when changing the pipeline order, the analysis tables/figures written, or the freeze and
 holdout steps. Data downloads need the reader's own ThetaData key (phase 1); everything after
 reads cached parquet. The analysis stage sweeps the robustness grid (recording every variant in
-the registry), writes tables to data/results/tables and figures to figures/. `--freeze` stores the
-chosen spec and the registry digest; `--run-holdout` then evaluates the frozen spec on dates on or
-after HOLDOUT_START exactly once (it refuses if the registry changed after freezing). Once a
+the registry), writes tables to data/results/tables (level metrics are labelled `_at_actual_exposure`) and
+figures to figures/. `--freeze` stores the
+chosen spec, the registry digest, the git commit, the config and source hashes and the grid (refusing on a dirty tree); `--run-holdout` then evaluates the frozen spec on dates on or
+after HOLDOUT_START exactly once (it refuses if the registry, the config hash or the source fingerprint changed after freezing, or the tree is dirty). Once a
 freeze record exists, re-running the analysis stage reuses the stored grid and never touches the
 registry.
 """
@@ -19,8 +25,8 @@ import numpy as np
 import pandas as pd
 
 from vrp import config
-from vrp.analysis import figures, inference, metrics, robustness
-from vrp.analysis.robustness import PRIMARY, Registry, Spec
+from vrp.analysis import figures, inference, metrics, robustness, skill
+from vrp.analysis.robustness import PRIMARY, RANDOM_STRATEGIES, Registry, Spec
 
 TABLES_DIR = config.RESULTS / "tables"
 FIGURES_DIR = config.ROOT / "figures"
@@ -33,46 +39,135 @@ FAR_FUTURE = pd.Timestamp("2100-01-01")  # opens the dated view for the holdout 
 
 
 def _primary_rows(daily: pd.DataFrame, spec: Spec) -> pd.DataFrame:
-    """Use to keep the rows of one spec: always-sell, its filtered strategy and its random draws."""
+    """Use to keep the rows of one spec: always-sell, its filtered strategy and its shifted-pattern
+    random draws (per-ticker and common shift)."""
     pre = spec.params_prefix
     extra = f"{spec.variant}>{float(spec.threshold)}"
     p = daily["params"]
     keep = (((daily["strategy"] == "always") & (p == pre))
             | ((daily["strategy"] == "filtered") & (p == f"{pre}|{extra}"))
-            | ((daily["strategy"] == "random") & p.str.startswith(f"{pre}|{extra}|seed=")))
+            | (daily["strategy"].isin(RANDOM_STRATEGIES) & p.str.startswith(f"{pre}|{extra}|seed=")))
     return daily[keep]
 
 
 def headline_table(daily: pd.DataFrame) -> pd.DataFrame:
-    """Use for metrics per (ticker, strategy); random-sell is the median over its draws."""
+    """Use for metrics per (ticker, strategy); random baselines are medians over their draws.
+
+    Level metrics are at actual exposure, with `mean_open` (average open positions) beside them;
+    the vm_* tail metrics rescale each series to always-sell's realized volatility for the ticker.
+    """
+    always_vol = {t: metrics.ann_vol(g.sort_values("date")["ret_excess"])
+                  for (t, name), g in daily.groupby(["ticker", "strategy"]) if name == "always"}
     rows = []
     for (t, name), g in daily.groupby(["ticker", "strategy"]):
         cap = metrics.capital_for(t)
-        if name == "random":
-            per = pd.DataFrame([metrics.summarize(x, cap) for _, x in g.groupby("params")])
+        tv = always_vol.get(t, float("nan"))
+        if name in RANDOM_STRATEGIES:
+            per = pd.DataFrame([metrics.summarize(x, cap, target_vol=tv) for _, x in g.groupby("params")])
             row = per.median().to_dict()
             row["n_draws"] = len(per)
         else:
-            row = metrics.summarize(g, cap)
+            row = metrics.summarize(g, cap, target_vol=tv)
         rows.append({"ticker": t, "strategy": name, **row})
     return pd.DataFrame(rows)
 
 
-def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int) -> pd.DataFrame:
-    """Use for the primary tests: paired bootstrap of filtered minus always-sell Sharpe; deflated
-    Sharpe of the filtered strategy's own Sharpe (trials and variance from the registry's filtered
-    Sharpes); and the random-sell rank (share at or above the filter, with a +1 correction)."""
+def _random_rank(daily: pd.DataFrame, strategy: str, sf: float) -> tuple[float, int]:
+    """Share of a baseline's draws whose COMBINED Sharpe is at or above the filter's (+1 corrected)."""
+    rnd = daily[(daily["strategy"] == strategy) & (daily["ticker"] == "COMBINED")]
+    sr = [metrics.sharpe(g.set_index("date")["ret_excess"]) for _, g in rnd.groupby("params")]
+    share = (float((1 + (pd.Series(sr) >= sf).sum()) / (1 + len(sr)))
+             if sr and np.isfinite(sf) else float("nan"))
+    return share, len(sr)
+
+
+BASELINES = (("random_common", "REFERENCE"), ("random", "secondary"))
+
+
+def final_rank_table(daily: pd.DataFrame) -> pd.DataFrame:
+    """Use for where the filter's final cumulative excess return falls among the shifted-pattern
+    draws, per ticker and COMBINED: rank_share is the share of draws at or above it (+1
+    corrected). Returns are at actual exposure; the common-shift baseline is the reference."""
+    rows = []
+    for t in sorted(daily["ticker"].unique()):
+        f = robustness.returns(daily, "filtered", t)
+        if f.empty:
+            continue
+        final = float(f.sum())
+        for name, role in BASELINES:
+            n = int(daily[(daily["strategy"] == name) & (daily["ticker"] == t)]["params"].nunique())
+            if n:
+                rows.append({"ticker": t, "baseline": name, "role": role, "n_draws": n,
+                             "filtered_final_return_at_actual_exposure": final,
+                             "rank_share": figures.random_final_rank(daily, final, t, name)})
+    return pd.DataFrame(rows, columns=["ticker", "baseline", "role", "n_draws",
+                                       "filtered_final_return_at_actual_exposure", "rank_share"])
+
+
+INFERENCE_COLUMNS = ["test", "estimate", "se", "p_value", "ci_low_1s", "n_obs", "n_eff", "mde",
+                     *[f"p_block_{b}" for b in config.SKILL_SENSITIVITY_BLOCKS],
+                     "passes", "sharpe_filtered", "sharpe_always", "n_trials", "sr0_daily",
+                     "dsr_n_obs", "dsr", "rank_share", "n_random", "note"]
+
+
+def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
+                    positions: pd.DataFrame | None = None, start=config.PRIMARY_SAMPLE_START,
+                    end=config.HOLDOUT_START) -> pd.DataFrame:
+    """Use for the pre-registered tests, one row each (all p-values one-sided).
+
+    1. always_vs_tbills and 2. filtered_vs_tbills: Sharpe of daily excess returns above zero
+    (studentized block bootstrap); row 2 also carries the deflated Sharpe (trials = signal x
+    threshold variants, effective sample size from the bootstrap). 3. skill_pooled (primary,
+    `passes` at p < 0.05 at both the 63- and 126-date blocks) and skill_spy: the skill regression on always-sell's positions, when
+    `positions` are given. Also filtered_minus_always (a joint test of skill and exposure,
+    uninformative when always-sell's Sharpe is near zero) and the random-baseline ranks of the
+    filtered Sharpe: one common shift across tickers is the reference, the per-ticker shift is
+    secondary (it breaks cross-ticker clustering). Standard errors, effective n, minimum detectable
+    slopes and Sharpe intervals are approximate (the bootstrap SE runs a few percent small in heavy tails).
+    """
     f = robustness.returns(daily, "filtered")
     a = robustness.returns(daily, "always")
-    boot = inference.bootstrap_sharpe_diff(f, a, n_boot=n_boot)
-    dsr = inference.deflated_from_series(f, max(registry.n_variants(), 1), registry.trial_variance())
-    rnd = daily[(daily["strategy"] == "random") & (daily["ticker"] == "COMBINED")]
-    sr_rand = [metrics.sharpe(g.set_index("date")["ret_excess"]) for _, g in rnd.groupby("params")]
-    sf = metrics.sharpe(f)
-    share = (float((1 + (pd.Series(sr_rand) >= sf).sum()) / (1 + len(sr_rand)))
-             if sr_rand and np.isfinite(sf) else float("nan"))
-    return pd.DataFrame([{"sharpe_filtered": sf, "sharpe_always": metrics.sharpe(a), **boot, **dsr,
-                          "n_random": len(sr_rand), "share_random_at_or_above_filtered": share}])
+    sf, sa = metrics.sharpe(f), metrics.sharpe(a)
+    rows = []
+
+    def add(test, estimate, boot=None, **kw):
+        b = boot or {}
+        rows.append({"test": test, "estimate": estimate, "se": b.get("se"), "p_value": b.get("p_value"),
+                     "ci_low_1s": b.get("ci_low_1s"), "n_obs": b.get("n_obs"), "n_eff": b.get("n_eff"),
+                     "sharpe_filtered": sf, "sharpe_always": sa, **kw})
+
+    add("always_vs_tbills", sa, inference.bootstrap_sharpe_vs_zero(a, n_boot=n_boot),
+        note="Sharpe of daily excess returns, equal-capital XLE+XLF+XLK, above zero")
+    boot_f = inference.bootstrap_sharpe_vs_zero(f, n_boot=n_boot)
+    dsr = inference.deflated_from_series(f, max(registry.n_variants(), 1), registry.trial_variance(),
+                                         n_eff=boot_f["n_eff"])
+    add("filtered_vs_tbills", sf, boot_f, n_trials=dsr["n_trials"], sr0_daily=dsr["sr0_daily"],
+        dsr_n_obs=dsr["dsr_n_obs"], dsr=dsr["dsr"],
+        note="same statistic for the filtered strategy; dsr deflates by signal x threshold trials")
+    if positions is not None:
+        rows_s, _ = skill.skill_tables(positions, start, end, n_boot=n_boot)
+        for _, r in rows_s.iterrows():
+            primary = r["sample"] == "pooled"
+            rows.append({"test": f"skill_{r['sample'].lower()}", "estimate": r["slope"], "se": r["se"],
+                         "p_value": r["p_value"], "n_obs": r["n_positions"], "n_eff": r["n_eff"],
+                         "mde": r["mde_slope"], **{c: r[c] for c in r.index if c.startswith("p_block_")},
+                         "sharpe_filtered": sf, "sharpe_always": sa,
+                         "passes": skill.passes(r["p_value"], r["p_block_126"]) if primary else None,
+                         "note": ("PRIMARY: slope of return on premium on entry band_z, ticker fixed effects, "
+                                  "date-block bootstrap" if primary else "secondary: SPY alone")})
+    diff = inference.bootstrap_sharpe_diff(f, a, n_boot=n_boot)
+    add("filtered_minus_always", diff["diff"], diff,
+        note="joint test of skill and exposure; uninformative when always-sell's Sharpe is near zero")
+    for name, label, role in (("random_common", "random_rank_common_shift", "REFERENCE"),
+                              ("random", "random_rank_shift", "secondary")):
+        share, n = _random_rank(daily, name, sf)
+        if n:
+            add(label, sf, rank_share=share, n_random=n,
+                note=(f"{role}: share of shifted-pattern draws with Sharpe at or above the filter's (+1 corrected); "
+                      + ("one shift common to all tickers keeps the filter's cross-ticker clustering"
+                         if name == "random_common" else
+                         "per-ticker shifts break that clustering and bias the rank against the filter")))
+    return pd.DataFrame(rows).reindex(columns=INFERENCE_COLUMNS)
 
 
 def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figures_dir, registry_path,
@@ -81,6 +176,9 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
 
     run_fn(spec, n_random=0) -> daily frame (always/filtered[/random], per ticker plus COMBINED).
     forecasts: date, ticker, har_forecast, realized_fwd and iv30 for the forecast figure.
+    The skill test (answer 3) needs always-sell's positions with `entry_band_z`: it uses
+    `run_fn.positions_for(PRIMARY)` when the runner provides it (make_runner does) and is skipped
+    otherwise.
     """
     tables_dir, figures_dir = Path(tables_dir), Path(figures_dir)
     tables_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +186,8 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
     frozen = Path(freeze_path).exists()
     grid_path = tables_dir / "robustness_grid.csv"
     primary = _primary_rows(run_fn(PRIMARY, n_random), PRIMARY)
+    positions_for = getattr(run_fn, "positions_for", None)
+    primary_positions = positions_for(PRIMARY) if positions_for else None  # before the sweep reruns it
     sample_start = pd.Timestamp(config.PRIMARY_SAMPLE_START)  # fixed in config, not from the grid
     if frozen and grid_path.exists():
         grid = pd.read_csv(grid_path)  # the registry is locked; reuse the stored sweep
@@ -103,13 +203,19 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
         hd = pd.read_parquet(Path(holdout_path).with_suffix(".daily.parquet"))
         full = pd.concat([primary, _primary_rows(hd, PRIMARY)], ignore_index=True)
     out = {"robustness_grid.csv": grid_path}
-    for name, df in (("headline_metrics.csv", headline_table(primary)),
-                     ("inference.csv", inference_table(primary, registry, n_boot)),
-                     ("crisis_windows.csv", robustness.crisis_table(full, holdout_done))):
+    tables = [("headline_metrics.csv", metrics.label_actual_exposure(headline_table(primary))),
+              ("inference.csv", inference_table(primary, registry, n_boot, primary_positions)),
+              ("crisis_windows.csv", metrics.label_actual_exposure(robustness.crisis_table(full, holdout_done))),
+              ("random_final_rank.csv", final_rank_table(primary))]
+    if primary_positions is not None:
+        tables.append(("skill_quintiles.csv", skill.quintile_tables(
+            primary_positions, config.PRIMARY_SAMPLE_START, config.HOLDOUT_START)))
+    for name, df in tables:
         df.to_csv(tables_dir / name, index=False)
         out[name] = tables_dir / name
     base = ((grid["ticker"] == "COMBINED") & (grid["fill"] == PRIMARY.fill)
-            & (grid["cost_level"] == PRIMARY.cost_level) & (grid["hedge_every"] == PRIMARY.hedge_every))
+            & (grid["cost_level"] == PRIMARY.cost_level) & (grid["hedge_every"] == PRIMARY.hedge_every)
+            & (grid["sizing"] == PRIMARY.sizing if "sizing" in grid else True))
     combined = grid[base]  # signal x threshold at the primary fill, cost and hedge settings
     out["equity_curves.png"] = figures.plot_equity(primary, figures_dir / "equity_curves.png")
     out["drawdowns.png"] = figures.plot_drawdowns(primary, figures_dir / "drawdowns.png")
@@ -121,22 +227,31 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
     return out
 
 
-def freeze_choices(registry_path, freeze_path, spec: Spec = PRIMARY) -> dict:
-    """Use once the sweep is done and choices are final: lock the spec and the registry digest."""
-    return robustness.freeze(Registry(registry_path), spec, freeze_path)
+def freeze_choices(registry_path, freeze_path, spec: Spec = PRIMARY, holdout_path=None,
+                   force_refreeze: bool = False) -> dict:
+    """Use once the sweep is done and choices are final: lock the spec, the registry digest, the
+    git commit, the config and source hashes, the processed-inputs hash and the grid. Refuses to
+    replace an existing freeze or to freeze after a holdout result unless `force_refreeze`."""
+    holdout_path = Path(freeze_path).with_name(HOLDOUT_RESULT.name) if holdout_path is None else holdout_path
+    return robustness.freeze(Registry(registry_path), spec, freeze_path, holdout_path=holdout_path,
+                             force_refreeze=force_refreeze)
 
 
 def run_holdout(run_fn, freeze_path, registry_path, result_path, n_boot: int = 2000) -> dict:
-    """Use once on the frozen spec; run_fn(spec, n_random=0) must cover dates after HOLDOUT_START."""
+    """Use once on the frozen spec; run_fn(spec, n_random=0) must cover dates after HOLDOUT_START.
+    The skill test (descriptive on the holdout) uses `run_fn.positions_for` when it exists."""
     return inference.evaluate_holdout(freeze_path, registry_path, lambda s: run_fn(s, 0), result_path,
-                                      n_boot=n_boot)
+                                      n_boot=n_boot, positions_fn=getattr(run_fn, "positions_for", None))
 
 
 # ---- real-data wiring --------------------------------------------------------------------------
 
 def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch=SWEEP_DIR,
-                start=None, **paths):
+                start=None, positions_cache: dict | None = None, **paths):
     """Use for the real run_fn(spec, n_random=0): the phase 3 backtest for one spec.
+
+    `run_fn.positions_for(spec)` returns always-sell's positions (with `entry_band_z`) from that
+    spec's latest run, for the skill test; `positions_cache` lets runners share the store.
 
     The primary spec with random draws writes the canonical data/results outputs; sweep specs
     write scratch files under `scratch` (data/results/sweep). `holdout` is the date the dated view cuts at;
@@ -145,16 +260,20 @@ def make_runner(tickers, holdout=config.HOLDOUT_START, tag: str = "pre", scratch
     from vrp.backtest import build
 
     def run_fn(spec: Spec, n_random: int = 0) -> pd.DataFrame:
-        names = ("always", "filtered") + (("random",) if n_random else ())
+        names = ("always", "filtered") + (RANDOM_STRATEGIES if n_random else ())
         canonical = spec == PRIMARY and n_random > 0 and tag == "pre"
         d = Path(scratch) / tag
         out = ({} if canonical or "out_daily" in paths else
                {"out_daily": d / "daily.parquet", "out_positions": d / "pos.parquet",
                 "out_skips": d / "skips.parquet"})
-        daily, _, _ = build.run(tickers, names, spec.cost_model(), spec.variant, spec.threshold,
-                                n_random, spec.hedge_every, holdout=holdout, start=start, **paths, **out)
+        daily, positions, _ = build.run(tickers, names, spec.cost_model(), spec.variant, spec.threshold,
+                                        n_random, spec.hedge_every, sizing=spec.sizing, holdout=holdout,
+                                        start=start, **paths, **out)
+        cache[spec.id] = positions[positions["strategy"] == "always"]
         return daily
 
+    cache = {} if positions_cache is None else positions_cache
+    run_fn.positions_for = lambda spec: cache.get(spec.id)
     return run_fn
 
 
@@ -171,6 +290,7 @@ def make_holdout_runner(tickers, inputs_dir=None, **paths):
 
     d = Path(inputs_dir) if inputs_dir else config.RESULTS / "holdout_inputs"
     fpath, ipath = d / "forecasts.parquet", d / "iv30.parquet"
+    cache: dict = {}
 
     def run_fn(spec: Spec, n_random: int = 0) -> pd.DataFrame:
         if not fpath.exists():
@@ -179,8 +299,9 @@ def make_holdout_runner(tickers, inputs_dir=None, **paths):
                           eval_path=d / "forecast_eval.csv",
                           **{k: v for k, v in paths.items() if k in VOL_PATHS})
         return make_runner(tickers, holdout=FAR_FUTURE, tag="holdout", start=config.HOLDOUT_START,
-                           forecasts_path=fpath, iv30_path=ipath, **paths)(spec, 0)
+                           positions_cache=cache, forecasts_path=fpath, iv30_path=ipath, **paths)(spec, 0)
 
+    run_fn.positions_for = lambda spec: cache.get(spec.id)
     return run_fn
 
 
@@ -207,6 +328,9 @@ def main(argv=None) -> None:
     ap.add_argument("--n-random", type=int, default=1000)
     ap.add_argument("--n-boot", type=int, default=2000)
     ap.add_argument("--freeze", action="store_true", help="lock the primary spec and registry")
+    ap.add_argument("--force-refreeze", action="store_true",
+                    help="with --freeze: replace an existing freeze record or freeze although a holdout "
+                         "result exists (deliberate, recorded as refrozen_at; never needed normally)")
     ap.add_argument("--run-holdout", action="store_true", help="evaluate the frozen spec once")
     a = ap.parse_args(argv)
     stages = ["data", "vol", "analysis"]  # the backtest runs inside the analysis stage
@@ -228,11 +352,11 @@ def main(argv=None) -> None:
 
     analysis()
     if a.freeze:
-        print(freeze_choices(REGISTRY, FREEZE))
+        print(freeze_choices(REGISTRY, FREEZE, force_refreeze=a.force_refreeze))
     if a.run_holdout:
         res = run_holdout(make_holdout_runner(a.tickers), FREEZE, REGISTRY, HOLDOUT_RESULT, a.n_boot)
-        print(json.dumps({k: res[k] for k in ("start", "end", "sharpe_filtered", "sharpe_always",
-                                              "diff", "ci_low", "ci_high", "p_value")}, indent=1))
+        print(json.dumps({k: res[k] for k in ("headline", "primary_skill", "start", "end", "answer1_always",
+                                              "answer2_filtered")}, indent=1, default=float))
         analysis()  # adds the post-holdout crisis windows; the registry is locked
     print(f"tables in {TABLES_DIR}, figures in {FIGURES_DIR}")
 

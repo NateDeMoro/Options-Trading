@@ -23,11 +23,24 @@ def load_year(client, year: int, cache_dir: Path = config.RAW_CALENDAR) -> pd.Da
 
 
 class TradingCalendar:
-    """Weekdays minus full closes; early closes carry a scheduled close time."""
+    """Weekdays minus full closes; early closes carry a scheduled close time.
 
-    def __init__(self, full_closes: set, early_closes: dict):
+    `unscheduled` maps an unscheduled closure's date to its announcement date (default
+    config.UNSCHEDULED_CLOSURES). `full_closes` is the historical record (what the market did);
+    `known_closes(as_of)` is what could be known on a date and is what forward-looking
+    day counts (IV30 time) must use.
+    """
+
+    def __init__(self, full_closes: set, early_closes: dict, unscheduled: dict | None = None):
         self.full_closes = full_closes
         self.early_closes = early_closes
+        self.unscheduled = dict(config.UNSCHEDULED_CLOSURES if unscheduled is None else unscheduled)
+
+    def known_closes(self, as_of) -> set:
+        """Use for the full closes known on `as_of`: scheduled holidays always, an unscheduled
+        closure (one in `full_closes` and `unscheduled`) only from its announcement date."""
+        d = pd.Timestamp(as_of).date()
+        return {c for c in self.full_closes if c not in self.unscheduled or self.unscheduled[c] <= d}
 
     @classmethod
     def from_frames(cls, frames) -> "TradingCalendar":

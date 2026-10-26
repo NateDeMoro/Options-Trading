@@ -50,3 +50,14 @@ def test_year_is_cached_after_first_load(tmp_path):
     calendar.load_year(client, 2019, tmp_path)
     calendar.load_year(client, 2019, tmp_path)
     assert client.calendar_year.call_count == 1
+
+
+def test_default_unscheduled_closures_come_from_config():
+    import datetime as dt
+    from vrp import config
+    cal = calendar.TradingCalendar({dt.date(2018, 12, 5), dt.date(2025, 1, 9), dt.date(2019, 7, 4)}, {})
+    assert cal.unscheduled == config.UNSCHEDULED_CLOSURES
+    assert dt.date(2018, 12, 5) in cal.known_closes("2018-12-03")
+    assert dt.date(2018, 12, 5) not in cal.known_closes("2018-11-30")
+    assert dt.date(2019, 7, 4) in cal.known_closes("2019-01-02")  # scheduled holidays are always known
+    assert config.UNSCHEDULED_CLOSURES[dt.date(2018, 12, 5)] == dt.date(2018, 12, 1)

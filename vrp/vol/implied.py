@@ -1,7 +1,8 @@
 """Black-Scholes pricing, implied vol, implied forward, 15:45 spot and constant-maturity ATM IV.
 
 Open when changing how IV, the forward or the hedge spot are derived from a day's chain.
-Everything prices off the implied forward (so dividends need no estimating); time is calendar
+Everything prices off the implied forward (dividends only enter the 15:45 spot back-out, estimated
+from the median of the last four paid dividends); time is calendar
 days / 365 and rates are continuous, matching vrp/data/quality.py. The 30-day IV interpolates
 total variance in trading-day time (holiday-aware when a calendar is given), so a weekend does not
 count as variance-bearing time.
@@ -100,21 +101,33 @@ def spot_from_forward(forward: float, r: float, T: float, dividends=()) -> float
     return forward * math.exp(-r * T) + pv
 
 
-def _dividends_between(dividends: pd.Series | None, start: pd.Timestamp, end: pd.Timestamp):
-    """Use when listing dividends to add back to spot: ex-dates in (start, end].
+def _estimated_dividends(dividends: pd.Series | None, start: pd.Timestamp, end: pd.Timestamp):
+    """Use when listing dividends to add back to spot: the schedule's ex-dates in (start, end].
 
-    The ex-date morning is already past at the 15:45 snapshot.
+    The ex-date morning is already past at the 15:45 snapshot. Ex-dates are published in advance
+    but the amount is not known, so each is estimated by the median of the last four regular
+    dividends already paid as of `start` (ex-date on or before it; fewer when fewer exist), which
+    keeps one irregular payment from carrying into the next quarter; with none paid yet the
+    dividend is ignored. Pass the series without OCC-adjusted specials (spot_dividends). The
+    realized future amount is never used.
     """
     if dividends is None or len(dividends) == 0:
         return []
+    past = dividends[dividends.index <= start]
+    if past.empty:
+        return []
+    est = float(past.iloc[-4:].median())
     d = dividends[(dividends.index > start) & (dividends.index <= end)]
-    return [((i - start).days / config.DAYS_PER_YEAR, float(a)) for i, a in d.items()]
+    return [((i - start).days / config.DAYS_PER_YEAR, est) for i in d.index]
 
 
 def trading_days_after(start, end, calendar: TradingCalendar | None = None) -> int:
-    """Use for the number of trading days in (start, end]; weekdays only without a calendar."""
+    """Use for the number of trading days in (start, end]; weekdays only without a calendar.
+
+    Closures count only if known on `start` (calendar.known_closes): an unscheduled closure is not
+    a holiday for snapshot dates before it was announced."""
     holidays = [] if calendar is None else sorted(
-        np.datetime64(pd.Timestamp(d).date()) for d in calendar.full_closes)
+        np.datetime64(pd.Timestamp(d).date()) for d in calendar.known_closes(start))
     s = np.datetime64((pd.Timestamp(start) + pd.Timedelta(days=1)).date())
     e = np.datetime64((pd.Timestamp(end) + pd.Timedelta(days=1)).date())
     return int(np.busday_count(s, e, holidays=holidays))
@@ -156,22 +169,25 @@ def atm_iv_by_expiry(day: pd.DataFrame, r: float, calendar: TradingCalendar | No
 
 
 def snapshot_spot(term: pd.DataFrame, date, r: float, dividends: pd.Series | None = None,
-                  min_dte: int = 1) -> float:
+                  min_dte: int = config.SPOT_MIN_DTE, n_expiries: int = config.SPOT_N_EXPIRIES) -> float:
     """Use when you need the 15:45 spot used for hedging and marking.
 
-    The discounted implied forward of the nearest expiry with no ex-dividend date before it; if
-    every expiry has one, the nearest expiry's discounted forward plus PV of its known dividends.
+    The median, over up to `n_expiries` nearest expiries with at least `min_dte` calendar days to
+    expiry, of the spot backed out of each implied forward (discounted forward plus the present
+    value of ex-dividend payments before that expiry, each estimated from the median of the last four
+    dividends already paid; see _estimated_dividends). Expiries closer than `min_dte` days carry the noisy
+    early-exercise premium of near-the-money American options, so they are skipped; if none is
+    far enough, the nearest expiry with any days left is used.
     """
     date = pd.Timestamp(date)
-    t = term[(term["dte"] >= min_dte) & term["forward"].notna()]
-    for _, row in t.iterrows():
-        if not _dividends_between(dividends, date, pd.Timestamp(row["expiration"])):
-            return spot_from_forward(row["forward"], r, row["T"])
-    if len(t):
-        row = t.iloc[0]
-        divs = _dividends_between(dividends, date, pd.Timestamp(row["expiration"]))
-        return spot_from_forward(row["forward"], r, row["T"], divs)
-    return float("nan")
+    t = term[term["forward"].notna()]
+    far = t[t["dte"] >= min_dte].head(n_expiries)
+    if far.empty:
+        far = t[t["dte"] >= 1].head(1)
+    spots = [spot_from_forward(row["forward"], r, row["T"],
+                               _estimated_dividends(dividends, date, pd.Timestamp(row["expiration"])))
+             for _, row in far.iterrows()]
+    return float(np.median(spots)) if spots else float("nan")
 
 
 def constant_maturity_iv(term: pd.DataFrame, target_days: int = config.IV_TARGET_DAYS,

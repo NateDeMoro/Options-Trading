@@ -41,33 +41,52 @@ def test_filtered_follows_flag():
     assert got == f["sell"].tolist()
 
 
-def test_random_matches_entry_rate_and_is_reproducible():
+def _pattern(f, thr_days=None):
+    return {"XLE": set(f.loc[f["sell"], "date"])}
+
+
+def test_shifted_pattern_keeps_the_filters_spacing_and_is_reproducible():
     f = strategies.signal_frame(_signals(), 0.5)
-    rate = f["sell"].sum() / f["eligible"].sum()
-    a = strategies.RandomSell(f, seed=3)
+    pattern = _pattern(f)
+    a = strategies.ShiftedSell(f, seed=3, pattern=pattern)
     picks = [d for d in DAYS if a.should_sell("XLE", d)]
-    assert len(picks) == round(rate * 180)
-    assert all(f.set_index("date").loc[d, "eligible"] for d in picks)
-    b = strategies.RandomSell(f, seed=3)
+    elig = sorted(f.loc[f["eligible"], "date"])
+    pos = {d: i for i, d in enumerate(elig)}
+    held = sorted(pos[d] for d in pattern["XLE"])
+    # every pattern day moved by one common circular shift of the eligible days
+    shifts = [k for k in range(1, len(elig))
+              if sorted(elig[(i + k) % len(elig)] for i in held) == picks]
+    assert len(shifts) == 1 and len(picks) == len(held)
+    assert picks != sorted(pattern["XLE"])
+    b = strategies.ShiftedSell(f, seed=3, pattern=pattern)
     assert picks == [d for d in DAYS if b.should_sell("XLE", d)]
-    c = strategies.RandomSell(f, seed=4)
+    c = strategies.ShiftedSell(f, seed=4, pattern=pattern)
     assert picks != [d for d in DAYS if c.should_sell("XLE", d)]
 
 
-def test_random_matches_given_realized_entries_not_the_signal_count():
-    f = strategies.signal_frame(_signals(), 0.5)
-    assert f["sell"].sum() > 20
-    a = strategies.RandomSell(f, seed=3, entries={"XLE": 17})
-    assert sum(a.should_sell("XLE", d) for d in DAYS) == 17
-    b = strategies.RandomSell(f, seed=3, entries={})
-    assert sum(b.should_sell("XLE", d) for d in DAYS) == 0
-
-
-def test_random_draws_only_from_enterable_days():
+def test_shifted_entries_are_restricted_to_enterable_days():
     f = strategies.signal_frame(_signals(), 0.5)
     enterable = {"XLE": set(DAYS[20:60])}
-    a = strategies.RandomSell(f, seed=3, entries={"XLE": 25}, enterable=enterable)
+    a = strategies.ShiftedSell(f, seed=3, pattern=_pattern(f), enterable=enterable)
     picks = [d for d in DAYS if a.should_sell("XLE", d)]
-    assert len(picks) == 25 and set(picks) <= enterable["XLE"]
-    b = strategies.RandomSell(f, seed=3, entries={"XLE": 25}, enterable={})
+    assert picks and set(picks) <= enterable["XLE"] and len(picks) < len(_pattern(f)["XLE"])
+    b = strategies.ShiftedSell(f, seed=3, pattern=_pattern(f), enterable={})
     assert not any(b.should_sell("XLE", d) for d in DAYS)
+    c = strategies.ShiftedSell(f, seed=3, pattern={}, enterable=enterable)
+    assert not any(c.should_sell("XLE", d) for d in DAYS)
+
+
+def _two_tickers():
+    sig = _signals()
+    other = sig.assign(ticker="XLF")
+    return pd.concat([sig, other], ignore_index=True)
+
+
+def test_common_shift_moves_every_ticker_by_the_same_amount_per_ticker_does_not():
+    f = strategies.signal_frame(_two_tickers(), 0.5)
+    pattern = {"XLE": set(f.loc[f["sell"] & (f["ticker"] == "XLE"), "date"])}
+    pattern["XLF"] = pattern["XLE"]  # identical clustering on both tickers
+    common = strategies.ShiftedSell(f, seed=5, pattern=pattern, common=True)
+    assert common.days["XLE"] == common.days["XLF"] and common.days["XLE"]  # cross-ticker timing kept
+    split = [strategies.ShiftedSell(f, seed=s, pattern=pattern) for s in range(8)]
+    assert any(x.days["XLE"] != x.days["XLF"] for x in split)  # independent shifts per ticker

@@ -288,3 +288,23 @@ def test_moneyness_filter_drops_an_expiry_with_no_valid_pair():
     rows = [raw_quote_row(strike=50.0, right="CALL", bid=0.0, ask=0.0),
             raw_quote_row(strike=50.0, right="PUT", bid=1.0, ask=1.1)]
     assert fetch_options.moneyness_filter(raw_quotes(rows)).empty
+
+
+def test_occ_adjusted_actions_are_corporate_actions_and_leave_the_spot_dividends(monkeypatch):
+    import datetime as dt
+    ex = pd.Timestamp("2020-01-08")
+    monkeypatch.setattr(fetch_underlying.config, "OCC_ADJUSTED_ACTIONS", {"XLE": [
+        {"ex_date": dt.date(2020, 1, 8), "strike_adjustment": 1.79, "distribution": 1.791}]})
+    df = underlying_series(10)
+    assert list(fetch_underlying.corporate_action_dates(df, "XLE")) == [ex]
+    assert len(fetch_underlying.corporate_action_dates(df, "XLF")) == 0
+    assert len(fetch_underlying.corporate_action_dates(df)) == 0
+    divs = pd.Series([0.5, 1.791], index=pd.DatetimeIndex(["2019-12-20", ex]))
+    assert list(fetch_underlying.spot_dividends(divs, "XLE").index) == [pd.Timestamp("2019-12-20")]
+    assert len(fetch_underlying.spot_dividends(divs, "XLF")) == 2  # other tickers keep every dividend
+
+
+def test_config_lists_the_xle_2019_special_distribution():
+    from vrp import config
+    (a,) = config.OCC_ADJUSTED_ACTIONS["XLE"]
+    assert a["ex_date"].isoformat() == "2019-12-30" and a["strike_adjustment"] == 1.79

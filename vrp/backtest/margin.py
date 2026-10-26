@@ -1,11 +1,16 @@
 """CBOE-style naked short straddle margin, recomputed daily.
 
 Open when changing the margin rule. Requirement per share for a naked leg is
-max(20% of spot - out-of-the-money amount + premium, 10% of spot (call) or strike (put) + premium);
+max(20% of spot (15% for SPY, a broad-based ETF) - out-of-the-money amount + premium, 10% of spot (call) or strike (put) + premium);
 the straddle is the larger side's requirement plus the other side's premium. Reported only; it does
 not move cash (collateral is assumed held in T-bills).
 """
 from vrp import config
+
+
+def margin_pct(ticker: str) -> float:
+    """Use for a ticker's share-of-underlying margin: 15% for SPY (broad-based), 20% for sector ETFs."""
+    return config.MARGIN_PCT_BY_TICKER.get(ticker, config.MARGIN_PCT)
 
 
 def naked_requirement(spot: float, strike: float, premium: float, right: str,
