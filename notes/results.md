@@ -1,6 +1,6 @@
-# Results (pre-holdout)
+# Results
 
-Status: pre-holdout results from the full run of 2026-10-26 (`uv run python -m vrp.run_all --from-stage analysis --workers 5`, commit `71f2596`). The holdout (2024-07-01 onward) has not been opened. Nothing has been frozen yet.
+Status: pre-holdout results from the full run of 2026-10-26 (`uv run python -m vrp.run_all --from-stage analysis --workers 5`, commit `71f2596`), plus the one-time holdout evaluation after the freeze (section 8).
 
 Sample: 2016-10-24 to 2024-06-28 (1,932 trading days). Primary portfolio: equal capital in XLE, XLF and XLK ($1M each). Bid/ask fills, base costs, daily delta hedge, fixed notional per entry, a new ~30-day straddle every eligible day. Returns are excess over T-bills on the fixed capital base.
 
@@ -151,9 +151,33 @@ In March 2020 the filter went from a handful of positions to about 20 as implied
 - 19 of about 10,900 ticker-days are missing because of corrupt vendor data (none in stress periods).
 - Many design choices were made with this period's data in view (never its strategy results); the holdout is the check on that.
 
-## 8. Holdout
+## 8. Holdout (run once, 2026-10-26)
 
-Not yet run. Requires a freeze first (clean git tree, config/source/input fingerprints), then one evaluation of the frozen primary specification on 2024-07-01 onward, reported descriptively.
+The design was frozen at commit `3831384` (git tag `pre-registration`; `data/results/freeze.json`, frozen 2026-10-26 22:43 UTC: primary spec, registry of 20 signal trials, config, source and input fingerprints). The frozen primary specification was then evaluated once on 2024-07-01 to 2026-10-23 (582 trading days). Holdout results are descriptive: about two years is too short to decide anything on its own.
+
+| Question | Holdout | Pre-holdout |
+|---|---|---|
+| Always-sell vs T-bills (XLE+XLF+XLK): Sharpe | -0.53 (p = 0.81) | -0.00 |
+| Always-sell annualized excess return | -2.3% | -0.0% |
+| Filtered vs T-bills: Sharpe | -0.49 (p = 0.88) | -0.42 |
+| Filtered annualized excess return | -0.2% | -0.4% |
+| Primary: alpha of filtered on always-sell | -0.10% a year, beta 0.05, p = 0.78 (63-day), 0.81 (126-day): does not pass | -0.39% a year: does not pass |
+| Skill test: slope of return on premium on band_z | -0.011, p = 0.59 (63-day), 0.65 (126-day) | -0.001, p = 0.53 |
+
+By ticker on the holdout (Sharpe of daily excess returns):
+
+| Ticker | Always-sell | Filtered | Filter alpha (annualized, p at 63-day) |
+|---|---|---|---|
+| SPY | 0.49 | -0.20 | -0.12% (p = 0.74) |
+| XLE | -0.33 | -0.30 | -0.08% (p = 0.69) |
+| XLF | -0.29 | -0.68 | -0.41% (p = 0.88) |
+| XLK | -0.69 | 0.15 | +0.21% (p = 0.19) |
+
+Holdout stress windows (XLE+XLF+XLK, excess return over the month): August 2024, always-sell -0.2%, filtered +0.1%; April 2025, always-sell -5.6%, filtered -0.4%. No positions were open across the XLE/XLK split on 2025-12-05 (entries crossing it were blocked).
+
+**The holdout agrees with the main period.** Selling volatility on the sector ETFs lost money after costs (worse than in-sample, driven by April 2025), SPY was again the one ticker where always-sell earned the premium, and the filter again showed no value: negative alpha, no ranking skill. Nothing in the holdout changes the conclusion.
+
+Not yet included: the crisis-window table rows for 2024-08 and 2025-04 from the pipeline (requires rerunning the analysis stage) and the holdout skill quintiles (in `data/results/holdout.json`).
 
 ## Figures
 
