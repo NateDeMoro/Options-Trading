@@ -13,7 +13,7 @@ over entry dates: blocks of `BLOCK` (63) consecutive entry dates, and every posi
 drawn date moves with it, so same-day trades across tickers stay paired. The one-sided p-value
 tests a positive slope (pass rule: p < 0.05 at both the 63- and 126-date blocks, see `passes`); the bootstrap SE gives the effective number of independent
 observations (N x (iid SE / bootstrap SE)^2) and the minimum detectable slope. The SE, effective n
-and minimum detectable slope are approximate (the bootstrap SE runs a few percent small in heavy
+and minimum detectable slope are approximate (the bootstrap SE runs about 6-16% small in heavy
 tails); the p-value is the quantity pre-registered.
 """
 import math
@@ -26,6 +26,8 @@ from vrp import config
 
 BLOCK = config.SKILL_BLOCK  # pre-registered block (entry dates); pass needs it and 126, 21 is sensitivity only
 MULTIPLIER = config.CONTRACT_MULTIPLIER
+MIN_DATES = 3  # a ticker needs this many distinct drawn dates in a resample to carry weight
+REL_FLOOR = 1e-10  # variance (and x-variation) below this share of the mean square is roundoff
 
 
 def position_table(positions: pd.DataFrame, start=None, end=None) -> pd.DataFrame:
@@ -78,6 +80,7 @@ def ticker_weights(df: pd.DataFrame) -> pd.Series:
 
 
 def _within(df: pd.DataFrame):
+    """Use to demean band_z and ret within each ticker (the fixed-effects transform); returns (x, y)."""
     x, y = df["band_z"], df["ret"]
     return (x - x.groupby(df["ticker"]).transform("mean"), y - y.groupby(df["ticker"]).transform("mean"))
 
@@ -116,6 +119,16 @@ def passes(p_value: float, p_block_126: float, alpha: float = config.SKILL_ALPHA
     return bool(p_value < alpha and p_block_126 < alpha)
 
 
+def passes_row(row, alpha: float = config.SKILL_ALPHA):
+    """Use for the pass rule on a skill_tables row, with the blocks taken from config.SKILL_PASS_BLOCKS
+    (the primary block's p-value is `p_value`, the others `p_block_<n>`). None if any is undefined,
+    including a block as long as the sample."""
+    ps = [row["p_value"] if b == BLOCK else row[f"p_block_{b}"] for b in config.SKILL_PASS_BLOCKS]
+    if not all(np.isfinite(p) for p in ps):
+        return None
+    return bool(all(p < alpha for p in ps))
+
+
 def draw_date_indices(n_dates: int, block: int, rng: np.random.Generator) -> np.ndarray:
     """Use to draw one resample of date positions: circular blocks of `block` consecutive dates,
     ceil(n / block) of them, cut to n_dates."""
@@ -147,15 +160,23 @@ def _date_stats(df: pd.DataFrame):
 
 
 def _slopes_from_stats(weights: np.ndarray, mats, weighted: bool = True) -> np.ndarray:
+    """Use for the fixed-effects slope of each resample (rows of `weights`: how often each date is
+    drawn). Variances and x-variation below REL_FLOOR of the mean square are treated as zero (roundoff
+    on repeated or identical draws would otherwise become a weight near 1e16), and a ticker with fewer
+    than MIN_DATES distinct drawn dates carries no weight."""
     n, sx, sy, sxx, sxy, syy = (weights @ m for m in mats)  # each (draws, tickers)
+    distinct = (weights > 0).astype(float) @ (mats[0] > 0).astype(float)
     with np.errstate(divide="ignore", invalid="ignore"):
-        keep = n > 0
+        keep = (n > 0) & (distinct >= MIN_DATES)
         nn = np.where(keep, n, 1)
         num = np.where(keep, sxy - sx * sy / nn, 0.0)
         den = np.where(keep, sxx - sx ** 2 / nn, 0.0)
+        den_ok = den > REL_FLOOR * np.where(keep, sxx, 0.0)
+        num, den = np.where(den_ok, num, 0.0), np.where(den_ok, den, 0.0)
         if weighted:  # inverse variance of each ticker's returns in THIS resample
             var = (syy - sy ** 2 / nn) / np.where(n > 1, n - 1, 1)
-            w = np.where((n > 1) & (var > 1e-300), 1.0 / np.where(var > 1e-300, var, 1), 0.0)
+            var_ok = keep & (n > 1) & (var > REL_FLOOR * syy / nn) & (var > 0)
+            w = np.where(var_ok, 1.0 / np.where(var_ok, var, 1), 0.0)
             num, den = num * w, den * w
         return num.sum(axis=1) / den.sum(axis=1)
 
@@ -190,17 +211,21 @@ def skill_test(df: pd.DataFrame, n_boot: int = 2000, block: int = BLOCK, seed: i
     is the plain fixed-effects slope, for reference.
     """
     nan = float("nan")
-    if len(df) < 10 or df["entry_date"].nunique() < 3:
+
+    def undefined(too_long=False):
         return {"slope": nan, "se": nan, "p_value": nan, "n_positions": int(len(df)),
                 "n_dates": int(df["entry_date"].nunique()), "n_eff": nan, "mde_slope": nan,
-                "slope_unweighted": nan, "block": block, "n_boot": 0}
+                "slope_unweighted": nan, "block": block, "n_boot": 0, "block_too_long": too_long}
+
+    if len(df) < 10 or df["entry_date"].nunique() < 3:
+        return undefined()
+    if block >= df["entry_date"].nunique():  # every resample would be a rotation: se 0, p 1
+        return undefined(True)
     slope = fe_slope(df, weighted)
     draws = bootstrap_slopes(df, n_boot, block, seed, weighted)
     draws = draws[np.isfinite(draws)]
     if not np.isfinite(slope) or len(draws) < 2:
-        return {"slope": nan, "se": nan, "p_value": nan, "n_positions": int(len(df)),
-                "n_dates": int(df["entry_date"].nunique()), "n_eff": nan, "mde_slope": nan,
-                "slope_unweighted": nan, "block": block, "n_boot": 0}
+        return undefined()
     se = float(draws.std(ddof=1))
     p = float((1 + np.sum(draws - draws.mean() >= slope - 1e-12)) / (1 + len(draws)))
     se_iid = _iid_se(df, slope, weighted)
@@ -208,7 +233,8 @@ def skill_test(df: pd.DataFrame, n_boot: int = 2000, block: int = BLOCK, seed: i
     return {"slope": float(slope), "se": se, "p_value": p, "n_positions": int(len(df)),
             "n_dates": int(df["entry_date"].nunique()), "n_eff": n_eff,
             "mde_slope": float((norm.ppf(1 - alpha) + norm.ppf(power)) * se),
-            "slope_unweighted": float(fe_slope(df)), "block": int(block), "n_boot": int(len(draws))}
+            "slope_unweighted": float(fe_slope(df)), "block": int(block), "n_boot": int(len(draws)),
+            "block_too_long": False}
 
 
 def quintile_table(df: pd.DataFrame, q: int = 5) -> pd.DataFrame:
@@ -250,6 +276,8 @@ def skill_tables(positions: pd.DataFrame, start=None, end=None, n_boot: int = 20
     for label, sub in _samples(positions, start, end, tickers):
         row = {"sample": label, **skill_test(sub, n_boot, block, seed)}
         for b in config.SKILL_SENSITIVITY_BLOCKS:  # sensitivity only; the pass/fail block is `block`
-            row[f"p_block_{b}"] = skill_test(sub, n_boot, b, seed)["p_value"]
+            other = skill_test(sub, n_boot, b, seed)
+            row[f"p_block_{b}"] = other["p_value"]
+            row["block_too_long"] = bool(row["block_too_long"] or other["block_too_long"])
         rows.append(row)
     return pd.DataFrame(rows), quintile_tables(positions, start, end, tickers)

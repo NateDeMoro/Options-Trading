@@ -2,11 +2,12 @@
 
 Run: uv run python -m vrp.run_all [--from-stage data|vol|analysis] [--n-random 1000]
      [--freeze] [--run-holdout]
-Pre-registered hypothesis (README "Hypothesis"): answer 1 always-sell beats T-bills, answer 2 the
-filtered strategy beats T-bills (studentized block bootstrap, one-sided), answer 3 (primary) the
-signal picks better trades (vrp.analysis.skill: return on premium on entry band_z, pooled with
-ticker fixed effects, inverse-variance ticker weights, date-block bootstrap; passes at one-sided
-p < 0.05 at both the 63- and the 126-date block).
+Pre-registered design (README "Hypothesis"): the headline is the filtered strategy on its own
+(filtered_headline.csv: total P&L, excess return, Sharpe vs T-bills by studentized block bootstrap,
+drawdown, CVaR); the primary test is the alpha of the filtered daily excess returns on always-sell's
+(vrp.analysis.alpha: joint day-pair block bootstrap, one-sided; passes at p < 0.05 at both the 63-
+and the 126-day block). Supporting: the trade-level skill test (vrp.analysis.skill), always-sell vs
+T-bills, the filtered-minus-always Sharpe difference, the deflated Sharpe and the shifted-baseline ranks.
 Open when changing the pipeline order, the analysis tables/figures written, or the freeze and
 holdout steps. Data downloads need the reader's own ThetaData key (phase 1); everything after
 reads cached parquet. The analysis stage sweeps the robustness grid (recording every variant in
@@ -25,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from vrp import config
-from vrp.analysis import figures, inference, metrics, robustness, skill
+from vrp.analysis import alpha, figures, inference, metrics, robustness, skill
 from vrp.analysis.robustness import PRIMARY, RANDOM_STRATEGIES, Registry, Spec
 
 TABLES_DIR = config.RESULTS / "tables"
@@ -104,9 +105,21 @@ def final_rank_table(daily: pd.DataFrame) -> pd.DataFrame:
                                        "filtered_final_return_at_actual_exposure", "rank_share"])
 
 
+def standalone_table(daily: pd.DataFrame, n_boot: int) -> pd.DataFrame:
+    """Use for the headline "is the filtered strategy good on its own?": one row of the filtered
+    equal-capital portfolio's total P&L, annualized excess return, Sharpe with its one-sided test
+    against zero (studentized block bootstrap), max drawdown, CVaR and mean open positions. Level
+    metrics are labelled at actual exposure (`ann_return` is the excess return over T-bills)."""
+    s = inference.standalone_filtered(daily, n_boot)
+    test = s.pop("sharpe_test")
+    row = {**s, "sharpe_p_value": test["p_value"], "sharpe_se": test["se"],
+           "sharpe_ci_low_1s": test["ci_low_1s"], "sharpe_n_eff": test["n_eff"]}
+    return metrics.label_actual_exposure(pd.DataFrame([row]))
+
+
 INFERENCE_COLUMNS = ["test", "estimate", "se", "p_value", "ci_low_1s", "n_obs", "n_eff", "mde",
                      *[f"p_block_{b}" for b in config.SKILL_SENSITIVITY_BLOCKS],
-                     "passes", "sharpe_filtered", "sharpe_always", "n_trials", "sr0_daily",
+                     "passes", "beta", "se_hac", "ir", "block_too_long", "sharpe_filtered", "sharpe_always", "n_trials", "sr0_daily",
                      "dsr_n_obs", "dsr", "rank_share", "n_random", "note"]
 
 
@@ -117,13 +130,17 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
 
     1. always_vs_tbills and 2. filtered_vs_tbills: Sharpe of daily excess returns above zero
     (studentized block bootstrap); row 2 also carries the deflated Sharpe (trials = signal x
-    threshold variants, effective sample size from the bootstrap). 3. skill_pooled (primary,
-    `passes` at p < 0.05 at both the 63- and 126-date blocks) and skill_spy: the skill regression on always-sell's positions, when
-    `positions` are given. Also filtered_minus_always (a joint test of skill and exposure,
+    threshold variants, effective sample size from the bootstrap). 3. alpha_vs_always (PRIMARY,
+    `passes` at p < 0.05 at both the 63- and 126-day blocks): the filtered daily excess returns
+    regressed on always-sell's (estimate = annualized alpha; beta, HAC SE and residual IR beside it),
+    with `alpha_vs_always_<ticker>` rows (SPY alone included) and `alpha_rank_common_shift` (the
+    alpha's rank among the common-shift draws, last). Supporting: skill_pooled (`passes` at both
+    blocks, from config.SKILL_PASS_BLOCKS) and skill_spy: the skill regression on always-sell's
+    positions, when `positions` are given. Also filtered_minus_always (a joint test of skill and exposure,
     uninformative when always-sell's Sharpe is near zero) and the random-baseline ranks of the
     filtered Sharpe: one common shift across tickers is the reference, the per-ticker shift is
     secondary (it breaks cross-ticker clustering). Standard errors, effective n, minimum detectable
-    slopes and Sharpe intervals are approximate (the bootstrap SE runs a few percent small in heavy tails).
+    slopes and Sharpe intervals are approximate (the bootstrap SE runs about 6-16% small in heavy tails).
     """
     f = robustness.returns(daily, "filtered")
     a = robustness.returns(daily, "always")
@@ -137,13 +154,26 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
                      "sharpe_filtered": sf, "sharpe_always": sa, **kw})
 
     add("always_vs_tbills", sa, inference.bootstrap_sharpe_vs_zero(a, n_boot=n_boot),
-        note="Sharpe of daily excess returns, equal-capital XLE+XLF+XLK, above zero")
+        note="Sharpe of daily excess returns, equal-capital XLE+XLF+XLK, above zero (SE and n_eff approximate)")
     boot_f = inference.bootstrap_sharpe_vs_zero(f, n_boot=n_boot)
     dsr = inference.deflated_from_series(f, max(registry.n_variants(), 1), registry.trial_variance(),
                                          n_eff=boot_f["n_eff"])
     add("filtered_vs_tbills", sf, boot_f, n_trials=dsr["n_trials"], sr0_daily=dsr["sr0_daily"],
         dsr_n_obs=dsr["dsr_n_obs"], dsr=dsr["dsr"],
         note="same statistic for the filtered strategy; dsr deflates by signal x threshold trials")
+    ares = alpha.alpha_results(daily, n_boot)
+
+    def add_alpha(test, r, note):
+        add(test, r["alpha_ann"], se=r["se"], p_value=r["p_value"], n_obs=r["n_obs"],
+            **{c: r[c] for c in r if c.startswith("p_block_")}, passes=r.get("passes"), beta=r["beta"],
+            se_hac=r["se_hac"], ir=r["ir"], block_too_long=r["block_too_long"], note=note)
+
+    add_alpha("alpha_vs_always", ares["primary"],
+              "PRIMARY: annualized alpha of filtered on always-sell daily excess returns, joint day-pair "
+              "block bootstrap (SE approximate; HAC SE cross-check)")
+    for t, r in ares["tickers"].items():
+        add_alpha(f"alpha_vs_always_{t.lower()}", r, "secondary: same regression for this ticker alone"
+                  if t == "SPY" else "secondary: same regression for this ticker")
     if positions is not None:
         rows_s, _ = skill.skill_tables(positions, start, end, n_boot=n_boot)
         for _, r in rows_s.iterrows():
@@ -152,9 +182,10 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
                          "p_value": r["p_value"], "n_obs": r["n_positions"], "n_eff": r["n_eff"],
                          "mde": r["mde_slope"], **{c: r[c] for c in r.index if c.startswith("p_block_")},
                          "sharpe_filtered": sf, "sharpe_always": sa,
-                         "passes": skill.passes(r["p_value"], r["p_block_126"]) if primary else None,
-                         "note": ("PRIMARY: slope of return on premium on entry band_z, ticker fixed effects, "
-                                  "date-block bootstrap" if primary else "secondary: SPY alone")})
+                         "passes": skill.passes_row(r) if primary else None,
+                         "block_too_long": r["block_too_long"],
+                         "note": ("supporting: slope of return on premium on entry band_z, ticker fixed "
+                                  "effects, date-block bootstrap (SE, mde and n_eff approximate)" if primary else "secondary: SPY alone")})
     diff = inference.bootstrap_sharpe_diff(f, a, n_boot=n_boot)
     add("filtered_minus_always", diff["diff"], diff,
         note="joint test of skill and exposure; uninformative when always-sell's Sharpe is near zero")
@@ -167,6 +198,11 @@ def inference_table(daily: pd.DataFrame, registry: Registry, n_boot: int,
                       + ("one shift common to all tickers keeps the filter's cross-ticker clustering"
                          if name == "random_common" else
                          "per-ticker shifts break that clustering and bias the rank against the filter")))
+    if ares["rank"]:
+        add("alpha_rank_common_shift", ares["primary"]["alpha_ann"], rank_share=ares["rank"]["rank_share"],
+            n_random=ares["rank"]["n_random"],
+            note="REFERENCE: share of common-shift draws whose alpha on always-sell is at or above the "
+                 "filter's (+1 corrected)")
     return pd.DataFrame(rows).reindex(columns=INFERENCE_COLUMNS)
 
 
@@ -203,7 +239,8 @@ def run_analysis(run_fn, forecasts: pd.DataFrame, grids: dict, tables_dir, figur
         hd = pd.read_parquet(Path(holdout_path).with_suffix(".daily.parquet"))
         full = pd.concat([primary, _primary_rows(hd, PRIMARY)], ignore_index=True)
     out = {"robustness_grid.csv": grid_path}
-    tables = [("headline_metrics.csv", metrics.label_actual_exposure(headline_table(primary))),
+    tables = [("filtered_headline.csv", standalone_table(primary, n_boot)),
+              ("headline_metrics.csv", metrics.label_actual_exposure(headline_table(primary))),
               ("inference.csv", inference_table(primary, registry, n_boot, primary_positions)),
               ("crisis_windows.csv", metrics.label_actual_exposure(robustness.crisis_table(full, holdout_done))),
               ("random_final_rank.csv", final_rank_table(primary))]
@@ -239,7 +276,7 @@ def freeze_choices(registry_path, freeze_path, spec: Spec = PRIMARY, holdout_pat
 
 def run_holdout(run_fn, freeze_path, registry_path, result_path, n_boot: int = 2000) -> dict:
     """Use once on the frozen spec; run_fn(spec, n_random=0) must cover dates after HOLDOUT_START.
-    The skill test (descriptive on the holdout) uses `run_fn.positions_for` when it exists."""
+    The headline metrics and alpha regression (descriptive on the holdout) need only the daily frame; the skill test uses `run_fn.positions_for` when it exists."""
     return inference.evaluate_holdout(freeze_path, registry_path, lambda s: run_fn(s, 0), result_path,
                                       n_boot=n_boot, positions_fn=getattr(run_fn, "positions_for", None))
 
@@ -355,7 +392,7 @@ def main(argv=None) -> None:
         print(freeze_choices(REGISTRY, FREEZE, force_refreeze=a.force_refreeze))
     if a.run_holdout:
         res = run_holdout(make_holdout_runner(a.tickers), FREEZE, REGISTRY, HOLDOUT_RESULT, a.n_boot)
-        print(json.dumps({k: res[k] for k in ("headline", "primary_skill", "start", "end", "answer1_always",
+        print(json.dumps({k: res[k] for k in ("headline", "standalone_filtered", "primary_alpha", "start", "end", "answer1_always",
                                               "answer2_filtered")}, indent=1, default=float))
         analysis()  # adds the post-holdout crisis windows; the registry is locked
     print(f"tables in {TABLES_DIR}, figures in {FIGURES_DIR}")

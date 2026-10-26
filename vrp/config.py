@@ -25,6 +25,12 @@ SKILL_BLOCK = 63
 SKILL_SENSITIVITY_BLOCKS = (21, 126)  # extra p-value columns (p_block_21, p_block_126)
 SKILL_PASS_BLOCKS = (63, 126)  # the pass rule needs p < SKILL_ALPHA at each of these
 SKILL_ALPHA = 0.05
+# Alpha test (vrp.analysis.alpha, the primary filter test): filtered daily excess returns regressed on
+# always-sell's; joint day-pair block bootstrap, one-sided alpha > 0. Same block rule as the skill
+# test: p < SKILL_ALPHA at BOTH 63 and 126 trading days; 21 is a reported sensitivity only.
+ALPHA_BLOCK = 63
+ALPHA_PASS_BLOCKS = (63, 126)
+ALPHA_SENSITIVITY_BLOCKS = (21,)
 
 # Special distributions the OCC handled by adjusting option strikes (yfinance records them only as
 # a dividend). Each is a corporate action for the engine (no entry crosses it, open straddles close

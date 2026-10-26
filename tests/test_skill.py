@@ -214,3 +214,45 @@ def test_pass_rule_needs_both_the_63_and_126_blocks_and_ignores_21():
     rows, _ = skill.skill_tables(_positions(_world(0.4, n_dates=300)), n_boot=100, seed=0)
     r = rows.iloc[0]
     assert skill.passes(r["p_value"], r["p_block_126"]) is True  # p_block_21 is not an argument
+
+
+def _stats_two_tickers(b_ret, b_dates):
+    rng = np.random.default_rng(0)
+    dates = pd.bdate_range("2020-01-02", periods=60)
+    z = rng.normal(size=60)
+    a = pd.DataFrame({"ticker": "A", "entry_date": dates, "band_z": z, "ret": 2 * z + rng.normal(size=60)})
+    zb = rng.normal(size=len(b_dates))
+    b = pd.DataFrame({"ticker": "B", "entry_date": dates[b_dates], "band_z": zb,
+                      "ret": np.asarray(b_ret(zb), dtype=float)})
+    both = pd.concat([a, b], ignore_index=True)
+    return a, both, skill._date_stats(both), len(skill._date_stats(both)[0])
+
+
+def test_a_ticker_with_constant_returns_in_a_resample_gets_no_weight():
+    a, both, mats, n_dates = _stats_two_tickers(lambda zb: np.full(len(zb), 0.1), list(range(60)))
+    got = skill._slopes_from_stats(np.ones((1, n_dates)), mats, True)[0]
+    assert got == pytest.approx(skill.fe_slope(a))  # roundoff variance (~1e-17) must not become weight 1e16
+
+
+def test_a_ticker_with_too_few_distinct_dates_in_a_resample_gets_no_weight():
+    a, both, mats, n_dates = _stats_two_tickers(lambda zb: zb * 5.0, [3, 4])
+    got = skill._slopes_from_stats(np.ones((1, n_dates)), mats, True)[0]
+    assert got == pytest.approx(skill.fe_slope(a))
+
+
+def test_block_at_least_the_number_of_entry_dates_gives_nan_and_a_flag():
+    df = _world(0.4, n_dates=30)
+    r = skill.skill_test(df, n_boot=50, block=30)
+    assert np.isnan(r["p_value"]) and np.isnan(r["se"]) and r["block_too_long"] is True
+    assert skill.skill_test(df, n_boot=50, block=10)["block_too_long"] is False
+    rows, _ = skill.skill_tables(_positions(_world(0.4, n_dates=100)), n_boot=50)
+    row = rows.iloc[0]  # the 126-date block exceeds 100 dates: no pass
+    assert bool(row["block_too_long"]) and skill.passes_row(row) is None
+
+
+def test_passes_row_reads_the_blocks_from_config():
+    from vrp import config
+    row = {"p_value": 0.01, "p_block_21": 0.5, "p_block_126": 0.04}
+    assert config.SKILL_PASS_BLOCKS == (63, 126) and skill.passes_row(row) is True
+    assert skill.passes_row({**row, "p_block_126": 0.06}) is False
+    assert skill.passes_row({**row, "p_value": float("nan")}) is None

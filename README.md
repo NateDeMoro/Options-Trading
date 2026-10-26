@@ -13,69 +13,67 @@ No number in the results section comes from a backtest; figures in the hypothesi
 
 ## Hypothesis (fixed before any results)
 
-**This test was redefined before any results existed.** The first version compared the Sharpe
-ratio of the filtered strategy with always-sell's. A third review found that comparison confuses
-filter skill with time in the market: the filter holds about 2.6 positions on average against about
-21 for always-sell, and with no skill at all the filter's Sharpe is roughly 0.5 to 0.7 times
-always-sell's, so the gap mostly tracks the sign of always-sell's Sharpe. It could pass with no
-skill (when always-sell loses money) or fail with real skill, and a change in costs alone flipped
-the conclusion. The test below measures skill at equal exposure instead. No backtest result had
-been produced, so changing it cost nothing; the original comparison is kept, relabelled.
+**The test design was finalized before any backtest results were computed.**
 
-All three answers use the equal-capital XLE+XLF+XLK portfolio on pre-holdout data from
+Everything uses the equal-capital XLE+XLF+XLK portfolio on pre-holdout data from
 `PRIMARY_SAMPLE_START` (`vrp/config.py`: the first option day plus the longest signal warm-up in the
 registered grid, set before results; every variant in the sweep and the primary are scored from it,
 so adding a variant cannot move the sample), with bid/ask fills and base costs. All tests are
-one-sided at 5%.
+one-sided at 5%. The filtered strategy is band z-score above 1 (`band_z`, k=1).
 
-1. **Does always-selling beat T-bills after costs?** Annualized Sharpe of daily excess returns
-   above zero, by a studentized block bootstrap (Ledoit-Wolf 2008).
-2. **Does the filtered strategy (band z-score above 1) beat T-bills after costs?** The same
-   statistic and test. The deflated Sharpe is applied to this Sharpe; its trials are the signal x
-   threshold variants only (fill, cost, hedge-frequency and sizing variants change how a signal is
-   traded, not which signal is chosen), and it uses the bootstrap's effective sample size instead
-   of the day count. Every variant sells volatility, so a value near 1 largely reflects the
-   variance premium, not filter skill.
-3. **Primary: does the signal pick better trades?** Among always-sell's positions entered on or
-   after `PRIMARY_SAMPLE_START` and settled or closed before `HOLDOUT_START`, regress each
-   position's return on premium (position P&L excluding interest, divided by its entry straddle
-   mid premium) on the entry-day band z-score as a continuous variable, pooled across XLE, XLF and
-   XLK with ticker fixed effects (`vrp/analysis/skill.py`). **Pre-registered weights:** each ticker's
-   positions are weighted by 1 / (variance of that ticker's return on premium), estimated from that
-   ticker's own positions in the test sample (dispersion only, never the signal-return
-   relationship), so one noisy ticker cannot dominate the pooled slope; the weights are recomputed
-   inside every bootstrap resample, so their estimation is part of the sampling variation, and
-   the unweighted slope is reported beside the weighted one (`slope_unweighted`). Inference is a block bootstrap over
-   entry dates (blocks of 63 entry dates, a pre-registered constant, `SKILL_BLOCK`: positions live about a
-   month and volatility regimes persist, so shorter blocks understate the standard error; every
-   position entered on a resampled date moves together, so same-day trades across tickers stay
-   paired). The pre-holdout test refuses any position that settled or closed on or after
-   `HOLDOUT_START`. **The hypothesis passes if the one-sided p-value for a positive slope is
-   below 0.05 at BOTH the 63-date and the 126-date block** (a very persistent regime can make the
-   63-date block alone over-reject, about 9% against the nominal 5% in simulation). The p-value at
-   21 dates is reported as a sensitivity only and never decides. Also reported: the slope's
-   bootstrap SE and the effective number of independent observations (both approximate: the
-   bootstrap SE runs about 6-16% small in heavy tails, so the minimum detectable slope, effective n
-   and Sharpe intervals are optimistic; p-values at the zero boundary are not affected), quintile
-   sorts of return on premium by band z-score ranked within ticker (descriptive), the minimum
-   detectable slope at 80% power (approximate), and the same regression
-   for SPY alone (secondary). Because the sample is always-sell's own trades, the filter's reduced
-   time in the market cannot drive the result.
+**Headline: is the filtered strategy good on its own?** Reported for the filtered strategy alone
+(`filtered_headline.csv`): total P&L, annualized excess return over T-bills, annualized Sharpe of
+daily excess returns with a one-sided test against zero (studentized block bootstrap, Ledoit-Wolf
+2008), maximum drawdown, 5% CVaR and mean open positions. Level metrics are at actual exposure.
 
-Retained but relabelled: the filtered-minus-always Sharpe comparison (paired studentized
-bootstrap). It is a joint test of skill and exposure, uninformative when always-sell's Sharpe is
-near zero, and is not the pass/fail criterion. The filter's rank among the shifted-pattern
-baselines uses the common-shift baseline as the reference (one shift across tickers keeps the
-filter's cross-ticker clustering; a no-skill filter ranks about 50%); the per-ticker shift is
-secondary because it breaks that clustering and ranks a no-skill filter near 40%.
+**Primary: does the filter add value beyond being short volatility?** The filter holds about 2.6
+positions on average against about 21 for always-sell, so its raw performance mostly reflects how
+much volatility it sells, not whether its timing is good. The test therefore regresses the filtered
+portfolio's daily excess returns on always-sell's over the same dates,
+r_f = alpha + beta * r_a + e (`vrp/analysis/alpha.py`). Beta absorbs the filter's time in the market;
+alpha is what remains. Inference is a circular block bootstrap that resamples (r_f, r_a) day pairs
+jointly in fixed blocks, recentred on zero, one-sided for alpha > 0 with the +1 correction.
+**The hypothesis passes if the one-sided p-value is below 0.05 at BOTH the 63- and the 126-trading-day
+block**; the 21-day block is a reported sensitivity only and never decides. A block as long as the
+sample is undefined (NaN, flagged `block_too_long`) rather than reported as p = 1. Also reported:
+annualized alpha (x252), beta, the bootstrap SE and a Newey-West HAC SE as a cross-check (both
+approximate: the bootstrap SE runs about 6-16% small in heavy tails, so SEs, the minimum detectable
+effect and effective n are optimistic; p-values at the zero boundary are not affected), the residual
+information ratio, and the filter's alpha rank among the common-shift baseline draws (each draw
+regressed on always-sell the same way; a no-skill filter ranks about 50%). Secondary: the same
+regression for each ticker and for SPY alone.
 
-**Holdout** (dates from 2024-07-01): the same three answers computed once on positions entered on
-or after `HOLDOUT_START`, reported descriptively (sign and size, with stated low power: the
-holdout is a single short regime), not pass/fail. The holdout summary and JSON headline the primary
-skill result; SPY and each single ticker are secondary.
+**Supporting evidence**
+- The trade-level skill test: among always-sell's positions entered on or after
+  `PRIMARY_SAMPLE_START` and settled or closed before `HOLDOUT_START`, regress each position's return
+  on premium (P&L excluding interest over its entry straddle mid premium) on the entry-day band
+  z-score, pooled across XLE, XLF and XLK with ticker fixed effects and inverse-variance ticker
+  weights (variance of that ticker's return on premium, recomputed inside every resample;
+  `vrp/analysis/skill.py`). Date-block bootstrap (blocks of 63 entry dates, `SKILL_BLOCK`; every
+  position entered on a drawn date moves with it); the pre-holdout test refuses any position that
+  settled or closed on or after `HOLDOUT_START`. Same pass rule (p < 0.05 at both the 63- and
+  126-date blocks, 21 as sensitivity). Quintile sorts ranked within ticker, the minimum detectable
+  slope at 80% power (approximate) and SPY alone are descriptive.
+- Does always-selling beat T-bills? Annualized Sharpe of daily excess returns above zero, same test as
+  the headline.
+- The filtered-minus-always Sharpe difference (paired studentized bootstrap): descriptive, a joint
+  test of skill and exposure, uninformative when always-sell's Sharpe is near zero.
+- The deflated Sharpe on the filtered strategy; its trials are the signal x threshold variants only
+  (fill, cost, hedge-frequency and sizing variants change how a signal is traded, not which signal is
+  chosen) and it uses the bootstrap's effective sample size instead of the day count. Every variant
+  sells volatility, so a value near 1 largely reflects the variance premium.
+- The filter's rank among the shifted-pattern baselines (Sharpe and final return), with the
+  common-shift baseline as the reference (one shift across tickers keeps the filter's cross-ticker
+  clustering); the per-ticker shift is secondary because it breaks that clustering and ranks a
+  no-skill filter near 40%.
+
+**Holdout** (dates from 2024-07-01): the headline metrics and the alpha regression computed once on
+the holdout, reported descriptively (sign and size, with stated low power: the holdout is a single
+short regime), not pass/fail, alongside the skill test. The holdout summary and JSON lead with the
+standalone metrics and the alpha result, with the skill test under `supporting`.
 
 Power is low by design of the data (about 8 years, heavily overlapping positions): the report
-states the minimum detectable slope, so an honest null reads as "no detectable skill at this
+states the minimum detectable effect, so an honest null reads as "no detectable skill at this
 sample size", not as proof of none.
 
 - Band z-score: (30-day ATM implied vol minus HAR forecast) divided by the standard deviation of the
@@ -148,11 +146,11 @@ straddle fails the flags is skipped and logged.
    capital. Level and tail metrics are labelled "at actual exposure"; volatility-matched versions
    (`vm_*`: the filtered series scaled to always-sell's realized volatility) sit beside them,
    because a part-time strategy looks safer only by holding fewer positions.
-6. **Inference** (`vrp/analysis/inference.py`, `skill.py`): the tests above. Studentized
+6. **Inference** (`vrp/analysis/inference.py`, `alpha.py`, `skill.py`): the tests above. Studentized
    stationary block bootstrap (Ledoit-Wolf 2008) with the Politis-White (2004,
    Patton-Politis-White 2009 corrected) data-driven mean block length, reporting the bootstrap SE
    and the effective sample size (the plain percentile bootstrap was 13-29% over-confident on
-   fat-tailed P&L); the skill regression with a date-block bootstrap; the deflated Sharpe over
+   fat-tailed P&L); the alpha regression with a joint day-pair block bootstrap; the skill regression with a date-block bootstrap; the deflated Sharpe over
    signal x threshold trials; the filter's rank among the shifted-pattern baselines (+1
    corrected); the holdout evaluated once on the frozen choice.
 7. **Robustness** (`vrp/analysis/robustness.py`): grids over signal variant and threshold, fill
@@ -164,21 +162,23 @@ straddle fails the flags is skipped and logged.
    crisis drawdown and CVaR rest largely on model prices). Every variant run is written to a
    registry with the hash of the sources that produced it; freezing locks the chosen spec, the
    registry, the git commit, a hash of `vrp/config.py`, a fingerprint of all Python sources under
-   `vrp/` plus `pyproject.toml` and `uv.lock`, a hash of the processed inputs (chain, underlying and
-   rates files) and the grid. Both the freeze and the holdout refuse on a dirty tree or without git
+   `vrp/` plus `pyproject.toml` and `uv.lock`, a hash of the processed inputs (chain, underlying,
+   rates and trading-calendar files) and the grid. Both the freeze and the holdout refuse on a dirty tree or without git
    (untracked generated files under `figures/` and `data/` do not count; tracked changes and
    untracked files elsewhere, such as `vrp/`, do), and the holdout refuses if the registry, the
    config hash, the source fingerprint or the inputs hash changed; docs, notes and tests may change
    after the freeze without voiding it. The freeze refuses if any signal x threshold trial in the
    registry came from different sources than the current ones, and refuses to overwrite an
    existing freeze record, or to run once a holdout result exists, unless `--force-refreeze` is
-   passed (a deliberate override, recorded as `refrozen_at`). All data the holdout will read must
+   passed (a deliberate override, recorded as `refrozen_at` and `holdout_result_existed`, with each
+   replaced record kept in `previous_freezes`). All data the holdout will read must
    be in place before freezing, since any change to it voids the freeze.
 8. **Reporting conventions**: bootstrap resamples default to `n_boot` 2000 (`--n-boot`) with seed 0,
    so tables reproduce exactly. The skill sample drops, before any test: positions still open,
    positions without an entry band z-score (signal undefined), positions with a non-positive entry
    premium or a non-finite return, and (pre-holdout) nothing silently past the cut: a position that
-   settles or closes on or after `HOLDOUT_START` raises instead of being dropped. A bootstrap
+   settles or closes on or after `HOLDOUT_START` raises instead of being dropped. A bootstrap block as
+   long as the sample gives NaN and `block_too_long`, never a pass. A bootstrap
    slope that is undefined (zero variance in a resample) is discarded and `n_boot` in the output
    counts the draws kept. Raw level metrics (return, volatility, drawdown, worst periods, CVaR)
    are labelled "at actual exposure" in the column names (`_at_actual_exposure`) and in the
@@ -191,9 +191,12 @@ Pending real-data runs. This section will be filled from the generated tables
 (`data/results/tables/`) and figures (`figures/`) once the pre-holdout run and the single holdout
 evaluation have been done. Planned contents:
 
-- Headline: the three answers (always-sell and filtered against T-bills, and the skill regression
-  with its SE, effective sample size, minimum detectable slope and quintile sort), then the
-  relabelled filtered-minus-always Sharpe comparison and the deflated Sharpe.
+- Headline: the filtered strategy on its own (`filtered_headline.csv`), then the primary alpha
+  regression against always-sell (alpha, beta, bootstrap and HAC SEs, residual IR, rank among the
+  common-shift draws).
+- Supporting: the skill regression (SE, effective sample size, minimum detectable slope, quintile
+  sort), always-sell against T-bills, the filtered-minus-always Sharpe comparison and the deflated
+  Sharpe.
 - Secondary: SPY and each single ticker.
 - Holdout: the frozen spec on dates from 2024-07-01.
 - Figures: vol surface (calm and stressed date), forecast vs realized vol, equity curves with the

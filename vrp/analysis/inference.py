@@ -18,6 +18,7 @@ from scipy.stats import norm
 
 from vrp import config
 from vrp.analysis import metrics as metrics_mod
+from vrp.analysis import alpha as alpha_mod
 from vrp.analysis import robustness, skill
 from vrp.analysis.metrics import sharpe
 
@@ -224,6 +225,22 @@ def deflated_from_series(returns: pd.Series, n_trials: int, var_trials: float,
             "dsr_n_obs": n_obs, "dsr": dsr}
 
 
+STANDALONE_KEYS = ("n_days", "total_return", "ann_return", "sharpe", "max_drawdown", "cvar_5", "mean_open")
+
+
+def standalone_filtered(daily: pd.DataFrame, n_boot: int = 2000, seed: int = 0) -> dict:
+    """Use for the headline "is the filtered strategy good on its own?": the filtered COMBINED
+    portfolio's total P&L (`total_pnl`), annualized excess return (`ann_return`), Sharpe of daily
+    excess returns with its one-sided studentized-bootstrap test against zero (`sharpe_test`),
+    max drawdown, CVaR and mean open positions. Level metrics are at actual exposure."""
+    g = daily[(daily["strategy"] == "filtered") & (daily["ticker"] == "COMBINED")]
+    m = metrics_mod.summarize(g, metrics_mod.capital_for("COMBINED"))
+    return {"total_pnl": float(g["pnl_total"].sum()) if "pnl_total" in g else float("nan"),
+            **{k: m[k] for k in STANDALONE_KEYS},
+            "sharpe_test": bootstrap_sharpe_vs_zero(robustness.returns(daily, "filtered"),
+                                                    n_boot=n_boot, seed=seed)}
+
+
 def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: int = 2000,
                      seed: int = 0, positions_fn=None) -> dict:
     """Use once, after choices are frozen, to evaluate the frozen spec on dates >= HOLDOUT_START.
@@ -235,10 +252,12 @@ def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: in
     touches docs, notes or tests is fine), or if a result already exists. Writes the result JSON
     (the daily frame goes beside it, first, so the result file marks "done") and returns it.
 
-    Reported descriptively (sign and size; the holdout is too short for a pass/fail test), with
-    the primary skill result first: `headline` names it and `primary_skill` is the pooled
-    return-on-premium regression row (when `positions_fn(spec)` gives always-sell's positions;
-    `skill` holds the pooled and SPY rows). Then `answer1_always` and `answer2_filtered` (Sharpe of
+    Reported descriptively (sign and size; the holdout is too short for a pass/fail test), the
+    standalone filtered metrics (`standalone_filtered`) and the alpha regression of the filtered
+    on always-sell daily excess returns (`primary_alpha`, with per-ticker and SPY rows under
+    `alpha_secondary` and the common-shift rank when draws exist) first; the skill test (the
+    pooled return-on-premium regression row, when `positions_fn(spec)` gives always-sell's
+    positions; `skill` holds the pooled and SPY rows) sits under `supporting`. Then `answer1_always` and `answer2_filtered` (Sharpe of
     daily excess returns against zero) and the relabelled filtered-minus-always comparison under
     `filtered_minus_always` (a joint test of skill and exposure, uninformative when always-sell's
     Sharpe is near zero). SEs, effective n and Sharpe intervals are approximate.
@@ -269,13 +288,15 @@ def evaluate_holdout(freeze_path, registry_path, run_fn, result_path, n_boot: in
         skill_rows, skill_quints = rows.to_dict("records"), quints.to_dict("records")
         pooled = [r for r in skill_rows if r["sample"] == "pooled"]
         primary = pooled[0] if pooled else None
-    headline = ("PRIMARY: does the signal pick better trades? Pooled return-on-premium slope on entry "
-                "band_z (see primary_skill); descriptive only on the holdout"
-                if primary is not None else
-                "primary skill result unavailable (no positions given); the Sharpe answers below are "
-                "secondary and descriptive only")
+    alpha_res = alpha_mod.alpha_results(daily, n_boot=n_boot, seed=seed)
+    headline = ("PRIMARY: does the filter add value beyond being short volatility? Alpha of the filtered "
+                "on always-sell daily excess returns (see primary_alpha), with the standalone filtered "
+                "metrics (standalone_filtered); descriptive only on the holdout (low power)")
     res = {
-        "headline": headline, "primary_skill": primary,
+        "headline": headline, "standalone_filtered": standalone_filtered(daily, n_boot, seed),
+        "primary_alpha": alpha_res["primary"],
+        "alpha_secondary": {"tickers": alpha_res["tickers"], "rank_common_shift": alpha_res["rank"]},
+        "supporting": {"skill_pooled": primary},
         "spec": rec["spec"], "n_variants": rec["n_variants"], "provenance": rec["provenance"],
         "start": str(daily["date"].min().date()), "end": str(daily["date"].max().date()),
         "descriptive_only": "holdout reported as sign and size with low power, not pass/fail",
