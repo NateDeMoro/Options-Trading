@@ -30,7 +30,7 @@ Volatility-selling backtest on sector ETF options (HAR-RV forecast vs implied vo
 | `vrp/analysis/skill.py` | changing the supporting trade-level skill test: return-on-premium regression on entry band_z (inverse-variance ticker weights, re-estimated per resample), date-block bootstrap (63-date block; pass needs 63 and 126, 21 sensitivity), pre-holdout exit guard, within-ticker quintiles, minimum detectable slope |
 | `vrp/analysis/robustness.py`, `figures.py` | changing the variant grid, the fixed sample start, registry (trials = signal x threshold; needs >=2 scored; entries carry source_hash)/freeze provenance (clean tree ignoring untracked figures/ and data/, config, source and inputs hashes, `--force-refreeze`), crisis windows (model-mark share) or the figures (path-calibrated common-shift band) |
 | `vrp/run_all.py` | running phase 4 (writes `filtered_headline.csv` first, alpha rows in `inference.csv`): `uv run python -m vrp.run_all [--from-stage analysis] [--freeze [--force-refreeze]] [--run-holdout] [--workers N]`; writes `random_final_rank.csv`, level metrics labelled `_at_actual_exposure` |
-| `README.md` | updating the write-up; results stay marked pending until the real runs are done |
+| `README.md`, `figures/` | updating the public write-up (results, how it works, findings highlights) and the committed main-period figures |
 | `tests/synthetic.py` | needing seeded GBM paths or a Black-Scholes chain in tests |
 | `tests/`, `pytest.ini` | adding tests; `-m live` runs ThetaData tests (skipped by default and in CI) |
 | `.github/workflows/tests.yml` | changing CI (uv sync + pytest, no live tests); GitHub CI is disabled, so run `uv run pytest` locally before merging |
