@@ -46,7 +46,7 @@ Full tables, crisis windows and caveats are in [`notes/results.md`](notes/result
 
 - The holdout run refuses to start if the config, code or inputs changed after the freeze.
 - A separate re-implementation matched all 271 positions of a real-data trace to within 1e-7 dollars.
-- 395 offline tests cover the pipeline.
+- 399 offline tests cover the pipeline.
 
 ## Limitations
 
