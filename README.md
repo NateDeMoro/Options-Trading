@@ -69,4 +69,4 @@ uv run python -m vrp.run_all --from-stage analysis   # backtests, tables and fig
 uv run pytest
 ```
 
-Code is in `vrp/` (data, vol, backtest, analysis), settings in `vrp/config.py`, and plans and notes in `notes/`.
+Code is in `vrp/` (data, vol, backtest, analysis), settings in `vrp/config.py`, and the full write-up in `notes/`.
